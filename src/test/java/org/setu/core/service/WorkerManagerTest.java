@@ -1,0 +1,255 @@
+package org.setu.core.service;
+
+import org.junit.jupiter.api.Test;
+import org.setu.core.domain.BatchId;
+import org.setu.core.domain.ExecutionBatch;
+import org.setu.core.domain.FailureDetail;
+import org.setu.core.domain.TestResult;
+import org.setu.core.domain.TestUnit;
+import org.setu.core.domain.TestUnitId;
+import org.setu.core.domain.WorkerId;
+import org.setu.core.domain.WorkerResult;
+import org.setu.core.ports.out.WorkerPort;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class WorkerManagerTest {
+
+    @Test
+    void collectsResultFromEveryWorkerWithoutFailFast() {
+        ExecutionBatch batchA = singleUnitBatch("batch-a", "org.example.ATest");
+        ExecutionBatch batchB = singleUnitBatch("batch-b", "org.example.BTest");
+
+        WorkerResult resultA = passed(batchA, "worker-a");
+        WorkerResult resultB = failed(batchB, "worker-b");
+        Map<BatchId, WorkerResult> canned = Map.of(batchA.id(), resultA, batchB.id(), resultB);
+
+        WorkerPort port = (batch, listener) -> immediateHandle(canned.get(batch.id()));
+
+        List<WorkerResult> results = new WorkerManager(port)
+                .runBatches(List.of(batchA, batchB), false, event -> { });
+
+        assertEquals(2, results.size());
+        assertTrue(results.contains(resultA));
+        assertTrue(results.contains(resultB));
+    }
+
+    @Test
+    void failFastTerminatesStillRunningWorkersAsSoonAsOneFails() {
+        ExecutionBatch survivingBatch = singleUnitBatch("batch-survivor", "org.example.SlowTest");
+        ExecutionBatch failingBatch = singleUnitBatch("batch-failure", "org.example.CrashTest");
+
+        CompletableFuture<WorkerResult> survivingFuture = new CompletableFuture<>();
+        AtomicInteger terminateCalls = new AtomicInteger();
+        WorkerId survivorId = new WorkerId("worker-survivor");
+
+        WorkerPort port = (batch, listener) -> {
+            if (batch.id().equals(survivingBatch.id())) {
+                // Never completes on its own; only completes once terminate() is invoked,
+                // simulating a worker that is genuinely still running its batch.
+                return handleBackedBy(survivorId, batch.id(), survivingFuture, () -> {
+                    terminateCalls.incrementAndGet();
+                    survivingFuture.complete(WorkerResult.crashed(survivorId, batch.id(), List.of(), Duration.ZERO,
+                            new FailureDetail(null, "terminated early", null)));
+                });
+            }
+            WorkerId failingId = new WorkerId("worker-failure");
+            CompletableFuture<WorkerResult> future = new CompletableFuture<>();
+            // Completes with a crash on a separate thread, independent of when the caller joins it.
+            new Thread(() -> future.complete(WorkerResult.crashed(failingId, batch.id(), List.of(), Duration.ZERO,
+                    new FailureDetail(null, "boom", null)))).start();
+            return handleBackedBy(failingId, batch.id(), future, () -> { });
+        };
+
+        List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
+                new WorkerManager(port).runBatches(List.of(survivingBatch, failingBatch), true, event -> { }));
+
+        assertEquals(2, results.size());
+        assertEquals(1, terminateCalls.get());
+        assertTrue(results.get(0).isCrashed());
+        assertTrue(results.get(1).isCrashed());
+    }
+
+    @Test
+    void collectsACrashedResultWhenSubmissionThrowsWithoutFailFast() {
+        ExecutionBatch batchA = singleUnitBatch("batch-a", "org.example.ATest");
+        ExecutionBatch batchB = singleUnitBatch("batch-b", "org.example.BTest");
+        WorkerResult resultA = passed(batchA, "worker-a");
+
+        WorkerPort port = (batch, listener) -> {
+            if (batch.id().equals(batchB.id())) {
+                throw new IllegalStateException("docker daemon unreachable");
+            }
+            return immediateHandle(resultA);
+        };
+
+        List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batchA, batchB), false, event -> { });
+
+        assertEquals(2, results.size());
+        assertEquals(resultA, results.get(0));
+        assertTrue(results.get(1).isCrashed());
+        assertEquals(batchB.id(), results.get(1).batchId());
+        assertTrue(results.get(1).workerFailureDetail().orElseThrow().message().contains("docker daemon unreachable"));
+    }
+
+    @Test
+    void failFastTerminatesAlreadyStartedWorkersAndSkipsRemainingBatchesWhenSubmissionThrows() {
+        ExecutionBatch firstBatch = singleUnitBatch("batch-first", "org.example.FirstTest");
+        ExecutionBatch failingSubmitBatch = singleUnitBatch("batch-bad-submit", "org.example.BadSubmitTest");
+        ExecutionBatch neverAttemptedBatch = singleUnitBatch("batch-never-attempted", "org.example.NeverTest");
+
+        CompletableFuture<WorkerResult> firstFuture = new CompletableFuture<>();
+        AtomicInteger firstTerminateCalls = new AtomicInteger();
+        WorkerId firstWorkerId = new WorkerId("worker-first");
+
+        WorkerPort port = (batch, listener) -> {
+            if (batch.id().equals(firstBatch.id())) {
+                return handleBackedBy(firstWorkerId, batch.id(), firstFuture, () -> {
+                    firstTerminateCalls.incrementAndGet();
+                    firstFuture.complete(WorkerResult.crashed(firstWorkerId, batch.id(), List.of(), Duration.ZERO,
+                            new FailureDetail(null, "terminated early", null)));
+                });
+            }
+            if (batch.id().equals(failingSubmitBatch.id())) {
+                throw new IllegalStateException("worker image not found");
+            }
+            throw new AssertionError("should never attempt to submit " + batch.id());
+        };
+
+        List<WorkerResult> results = new WorkerManager(port)
+                .runBatches(List.of(firstBatch, failingSubmitBatch, neverAttemptedBatch), true, event -> { });
+
+        assertEquals(3, results.size());
+        assertEquals(1, firstTerminateCalls.get());
+        assertTrue(results.get(0).isCrashed());
+        assertTrue(results.get(1).isCrashed());
+        assertTrue(results.get(2).isCrashed());
+        assertEquals(neverAttemptedBatch.id(), results.get(2).batchId());
+    }
+
+    @Test
+    void failFastTerminatesTheSurvivorExactlyOnceWhenTwoWorkersFailIndependentlyAndConcurrently() {
+        ExecutionBatch survivingBatch = singleUnitBatch("batch-survivor", "org.example.SlowTest");
+        ExecutionBatch failingBatchOne = singleUnitBatch("batch-failure-1", "org.example.CrashTestOne");
+        ExecutionBatch failingBatchTwo = singleUnitBatch("batch-failure-2", "org.example.CrashTestTwo");
+
+        CompletableFuture<WorkerResult> survivingFuture = new CompletableFuture<>();
+        AtomicInteger survivorTerminateCalls = new AtomicInteger();
+        WorkerId survivorId = new WorkerId("worker-survivor");
+        // Both failing workers rendezvous here so they complete at roughly the same
+        // instant from separate threads, independently of one another — the actual
+        // race the AtomicBoolean CAS guard in watchForFirstFailure protects against,
+        // as opposed to one failure merely cascading into another's termination.
+        CyclicBarrier bothFailingWorkersReady = new CyclicBarrier(2);
+
+        WorkerPort port = (batch, listener) -> {
+            if (batch.id().equals(survivingBatch.id())) {
+                // Never completes on its own; only completes once terminate() is invoked,
+                // simulating a worker that is genuinely still running its batch.
+                return handleBackedBy(survivorId, batch.id(), survivingFuture, () -> {
+                    survivorTerminateCalls.incrementAndGet();
+                    survivingFuture.complete(WorkerResult.crashed(survivorId, batch.id(), List.of(), Duration.ZERO,
+                            new FailureDetail(null, "terminated early", null)));
+                });
+            }
+            WorkerId failingId = new WorkerId("worker-" + batch.id().value());
+            CompletableFuture<WorkerResult> future = new CompletableFuture<>();
+            new Thread(() -> {
+                awaitBarrierUninterruptibly(bothFailingWorkersReady);
+                future.complete(WorkerResult.crashed(failingId, batch.id(), List.of(), Duration.ZERO,
+                        new FailureDetail(null, "boom", null)));
+            }).start();
+            return handleBackedBy(failingId, batch.id(), future, () -> { });
+        };
+
+        List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
+                new WorkerManager(port).runBatches(
+                        List.of(survivingBatch, failingBatchOne, failingBatchTwo), true, event -> { }));
+
+        assertEquals(3, results.size());
+        assertEquals(1, survivorTerminateCalls.get());
+        assertTrue(results.stream().allMatch(WorkerResult::isCrashed));
+    }
+
+    private static void awaitBarrierUninterruptibly(CyclicBarrier barrier) {
+        try {
+            barrier.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        } catch (BrokenBarrierException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Test
+    void mapsAnUnexpectedExceptionalCompletionToACrashedResult() {
+        ExecutionBatch batch = singleUnitBatch("batch-x", "org.example.XTest");
+        CompletableFuture<WorkerResult> future = new CompletableFuture<>();
+        future.completeExceptionally(new IllegalStateException("adapter exploded"));
+        WorkerPort port = (b, listener) -> handleBackedBy(new WorkerId("worker-x"), b.id(), future, () -> { });
+
+        List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batch), false, event -> { });
+
+        assertEquals(1, results.size());
+        assertTrue(results.get(0).isCrashed());
+        assertEquals("adapter exploded", results.get(0).workerFailureDetail().orElseThrow().message());
+    }
+
+    private static WorkerPort.WorkerHandle handleBackedBy(
+            WorkerId workerId, BatchId batchId, CompletableFuture<WorkerResult> future, Runnable onTerminate) {
+        return new WorkerPort.WorkerHandle() {
+            @Override
+            public WorkerId workerId() {
+                return workerId;
+            }
+
+            @Override
+            public BatchId batchId() {
+                return batchId;
+            }
+
+            @Override
+            public CompletableFuture<WorkerResult> result() {
+                return future;
+            }
+
+            @Override
+            public void terminate() {
+                onTerminate.run();
+            }
+        };
+    }
+
+    private static WorkerPort.WorkerHandle immediateHandle(WorkerResult result) {
+        return handleBackedBy(result.workerId(), result.batchId(), CompletableFuture.completedFuture(result), () -> { });
+    }
+
+    private static WorkerResult passed(ExecutionBatch batch, String workerId) {
+        return WorkerResult.completed(new WorkerId(workerId), batch.id(),
+                List.of(TestResult.passed(batch.testUnits().get(0).id(), Duration.ofMillis(5))),
+                List.of(), Duration.ofMillis(5));
+    }
+
+    private static WorkerResult failed(ExecutionBatch batch, String workerId) {
+        FailureDetail failure = new FailureDetail("AssertionError", "expected true", null);
+        return WorkerResult.completed(new WorkerId(workerId), batch.id(),
+                List.of(TestResult.failed(batch.testUnits().get(0).id(), Duration.ofMillis(5), failure)),
+                List.of(), Duration.ofMillis(5));
+    }
+
+    private static ExecutionBatch singleUnitBatch(String batchId, String className) {
+        TestUnit unit = TestUnit.ofClass(new TestUnitId(className), className);
+        return new ExecutionBatch(new BatchId(batchId), List.of(unit));
+    }
+}

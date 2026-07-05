@@ -1,0 +1,114 @@
+package org.setu.core.ports.out;
+
+import org.setu.core.domain.BatchId;
+import org.setu.core.domain.ExecutionBatch;
+import org.setu.core.domain.WorkerId;
+import org.setu.core.domain.WorkerResult;
+import org.setu.core.domain.event.WorkerEvent;
+
+import java.util.concurrent.CompletableFuture;
+
+/**
+ * Runs a single {@link ExecutionBatch} on an isolated worker, exposing a
+ * structured protocol rather than a synchronous "run and return" call.
+ *
+ * <p>Per CLAUDE.md, a worker "exposes a protocol rather than simply running
+ * shell commands", emits a stream of structured {@link WorkerEvent}s as it
+ * runs, and "must never communicate directly with the console". A
+ * synchronous method that only returned a final {@link WorkerResult} would
+ * lose that: there would be nowhere for live progress and log lines to flow
+ * to before the batch finished, breaking the logging philosophy's
+ * requirement that every log line be streamed in real time. This port is
+ * therefore event-driven: {@link #submit} takes a listener that is invoked
+ * for every event as it occurs, and returns a {@link WorkerHandle} the
+ * caller can use to await the eventual result or terminate the worker early.
+ *
+ * <p>Implementations own the full lifecycle of the underlying execution
+ * technology (e.g. a Docker container): starting it, streaming its output as
+ * events, and cleaning it up once the batch finishes or the handle is
+ * terminated. Callers (the {@code WorkerManager} service) only ever see this
+ * abstraction, never the concrete technology.
+ */
+public interface WorkerPort {
+
+    /**
+     * Starts a new worker running the given batch.
+     *
+     * <p>This call must not block waiting for the batch to finish; it starts
+     * the worker and returns immediately with a handle representing the
+     * in-flight execution.
+     *
+     * @param batch    the batch of test units to execute
+     * @param listener invoked for every {@link WorkerEvent} the worker emits,
+     *                 for as long as the worker runs; implementations must
+     *                 call it from a single logical stream of events per
+     *                 worker (events for one worker are not delivered
+     *                 concurrently with each other) and must never let a
+     *                 listener exception abort the worker
+     * @return a handle to the started worker
+     */
+    WorkerHandle submit(ExecutionBatch batch, WorkerEventListener listener);
+
+    /**
+     * Receives {@link WorkerEvent}s pushed live by a worker as it executes
+     * its batch.
+     *
+     * <p>A separate, named interface (rather than a bare {@code Consumer})
+     * so the delivery contract above can be documented once and referenced
+     * from every call site (a {@code WorkerManager} forwarding events, an
+     * orchestrator relaying them to a {@code ReportingPort}, etc).
+     */
+    @FunctionalInterface
+    interface WorkerEventListener {
+        void onEvent(WorkerEvent event);
+    }
+
+    /**
+     * A handle to a single worker's in-flight or completed execution.
+     *
+     * <p>Implementations must complete {@link #result()} exactly once,
+     * whether the worker finishes normally, crashes, or is stopped early via
+     * {@link #terminate()} — in every case with a {@link WorkerResult}
+     * (using {@link WorkerResult#crashed} for abnormal endings), not by
+     * failing the future. This keeps every consumer of worker results (the
+     * result aggregator in particular) able to treat all outcomes uniformly.
+     * A future may still complete exceptionally in the rare case of an
+     * infrastructure fault so severe the adapter cannot construct even a
+     * crashed {@code WorkerResult}; callers must be prepared for that as a
+     * fallback, not the expected path.
+     */
+    interface WorkerHandle {
+
+        /**
+         * @return the identifier of the worker backing this handle
+         */
+        WorkerId workerId();
+
+        /**
+         * @return the identifier of the batch this worker was assigned
+         */
+        BatchId batchId();
+
+        /**
+         * @return a future that completes with this worker's result once it
+         * finishes running its batch, crashes, or is terminated
+         */
+        CompletableFuture<WorkerResult> result();
+
+        /**
+         * Requests that this worker stop as soon as possible, without
+         * necessarily finishing its assigned batch (e.g. because another
+         * worker already failed and the execution is configured to fail
+         * fast). Implementations must still complete {@link #result()}
+         * afterwards, reflecting whatever the worker managed to report
+         * before stopping.
+         *
+         * <p>Implementations must treat this as a safe no-op if {@link #result()}
+         * has already completed, whether normally, via crash, or via an
+         * earlier call to this method. Callers (the {@code WorkerManager}
+         * service) may call {@code terminate()} on any handle regardless of
+         * whether it is still in flight, and may call it more than once.
+         */
+        void terminate();
+    }
+}

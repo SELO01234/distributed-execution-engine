@@ -1,0 +1,425 @@
+package org.setu.adapter.out.docker;
+
+import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.command.CreateContainerResponse;
+import com.github.dockerjava.api.command.WaitContainerResultCallback;
+import com.github.dockerjava.api.model.Frame;
+import com.github.dockerjava.core.DefaultDockerClientConfig;
+import com.github.dockerjava.core.DockerClientImpl;
+import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
+import com.github.dockerjava.transport.DockerHttpClient;
+import org.setu.core.domain.ExecutionBatch;
+import org.setu.core.domain.FailureDetail;
+import org.setu.core.domain.TestResult;
+import org.setu.core.domain.TestUnit;
+import org.setu.core.domain.WorkerId;
+import org.setu.core.domain.WorkerResult;
+import org.setu.core.domain.event.WorkerEvent;
+import org.setu.core.ports.out.WorkerPort;
+
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
+
+/**
+ * {@link WorkerPort} adapter that runs each {@link ExecutionBatch} inside its
+ * own Docker container, using the {@code docker-java} client (httpclient5
+ * transport).
+ *
+ * <p><b>Known, documented simplification — no per-test result parsing.</b>
+ * Determining a genuine per-test pass/fail breakdown would require parsing
+ * Surefire XML reports (or an equivalent structured test-result format) from
+ * inside the container after it finishes, which is out of scope for this
+ * pass. Instead, this adapter runs the container with a command built from
+ * the batch's test units (see {@link #buildCommand}) and derives the whole
+ * batch's outcome purely from the container's exit code:
+ * <ul>
+ *     <li>exit code {@code 0} &rarr; every {@link TestUnit} in the batch is
+ *     reported via {@link TestResult#passed};</li>
+ *     <li>any other exit code &rarr; every {@link TestUnit} in the batch is
+ *     reported via {@link TestResult#failed}, carrying a {@link FailureDetail}
+ *     built from the exit code and the captured tail of the container's log
+ *     output. This is the whole batch being marked failed, not a synthesized
+ *     per-test breakdown — this adapter has no way to know which specific
+ *     test(s) within the batch actually failed, so it does not pretend to.</li>
+ * </ul>
+ * A container that never got the chance to run any tests at all — the image
+ * fails to pull, {@code docker create}/{@code docker start} itself throws, the
+ * daemon is unreachable, etc. — is a <b>worker crash</b>
+ * ({@link WorkerResult#crashed}), which is distinct from every test in the
+ * batch failing: a crash means the batch's outcome is entirely unknown,
+ * whereas a non-zero exit means the batch ran and something in it failed.
+ * Likewise, a worker stopped early via {@link WorkerPort.WorkerHandle#terminate()}
+ * (e.g. because another worker failed and the run is configured to fail fast)
+ * is reported as a crash, per {@link WorkerEvent.Failure}'s documented
+ * "crashes or is killed" case, never as every test having failed.
+ *
+ * <p><b>Also out of scope</b>: pulling the worker image on demand. The image
+ * named by {@link #workerImage} must already be present on the Docker host;
+ * if it is not, container creation fails and is reported as a worker crash
+ * rather than this adapter transparently pulling it first.
+ *
+ * <p>Per-test {@link TestResult#duration()} is reported as {@link Duration#ZERO}
+ * in both branches above: without report parsing, only the whole container's
+ * run time is known ({@link WorkerResult#duration()}), not any individual
+ * test's share of it.
+ *
+ * <p>Every method here depends only on {@link WorkerPort} and the core
+ * domain/event types plus {@code docker-java}; it has no dependency on any
+ * other output port or adapter (Maven discovery, console rendering, etc).
+ *
+ * <p>{@link #submit} never blocks: it mints a {@link WorkerId}, returns a
+ * {@link DockerContainerWorkerHandle} immediately, and performs every actual
+ * Docker interaction (container creation, start, live log streaming, waiting
+ * for exit, and cleanup) on {@link #executor}.
+ */
+public final class DockerWorkerAdapter implements WorkerPort {
+
+    /** Default worker image used when no image is supplied explicitly. */
+    public static final String DEFAULT_WORKER_IMAGE = "build-runner/worker:latest";
+
+    private static final String WORKER_ID_PREFIX = "docker-worker-";
+    private static final String CONTAINER_NAME_PREFIX = "build-runner-";
+    private static final Duration LOG_STREAM_DRAIN_TIMEOUT = Duration.ofSeconds(5);
+
+    private final DockerClient dockerClient;
+    private final String workerImage;
+    private final Executor executor;
+    private final AtomicLong workerSequence = new AtomicLong();
+
+    /**
+     * Creates an adapter using {@link #DEFAULT_WORKER_IMAGE} and an internally
+     * managed executor.
+     *
+     * @param dockerClient the Docker client used to talk to the daemon;
+     *                      injected rather than constructed here so tests can
+     *                      supply a mock and callers can supply a client
+     *                      configured however they need (TLS, remote host,
+     *                      etc.) — see {@link #createDefaultDockerClient()}
+     *                      for a ready-made one using the httpclient5
+     *                      transport
+     */
+    public DockerWorkerAdapter(DockerClient dockerClient) {
+        this(dockerClient, DEFAULT_WORKER_IMAGE);
+    }
+
+    /**
+     * Creates an adapter using an internally managed executor.
+     *
+     * @param dockerClient the Docker client used to talk to the daemon
+     * @param workerImage  the image (and tag) each worker container is
+     *                      created from; must already exist on the Docker
+     *                      host, see this class's Javadoc
+     */
+    public DockerWorkerAdapter(DockerClient dockerClient, String workerImage) {
+        this(dockerClient, workerImage, Executors.newCachedThreadPool(daemonThreadFactory()));
+    }
+
+    /**
+     * Creates an adapter with every infrastructure dependency injected.
+     *
+     * @param dockerClient the Docker client used to talk to the daemon
+     * @param workerImage  the image (and tag) each worker container is
+     *                      created from; must already exist on the Docker
+     *                      host, see this class's Javadoc
+     * @param executor     runs the asynchronous per-worker container
+     *                      lifecycle (create, start, stream, wait, clean up)
+     *                      so that {@link #submit} itself never blocks
+     */
+    public DockerWorkerAdapter(DockerClient dockerClient, String workerImage, Executor executor) {
+        this.dockerClient = Objects.requireNonNull(dockerClient, "dockerClient must not be null");
+        this.workerImage = requireNonBlank(workerImage, "workerImage");
+        this.executor = Objects.requireNonNull(executor, "executor must not be null");
+    }
+
+    /**
+     * Builds a {@link DockerClient} configured the way this project depends
+     * on it: the httpclient5 transport, talking to the Docker host resolved
+     * from the standard {@code DOCKER_HOST}/environment configuration. A
+     * convenience for composition roots that don't need any customization
+     * beyond that; anything else should construct its own {@link DockerClient}
+     * and pass it to a constructor above.
+     */
+    public static DockerClient createDefaultDockerClient() {
+        DefaultDockerClientConfig config = DefaultDockerClientConfig.createDefaultConfigBuilder().build();
+        DockerHttpClient httpClient = new ApacheDockerHttpClient.Builder()
+                .dockerHost(config.getDockerHost())
+                .sslConfig(config.getSSLConfig())
+                .build();
+        return DockerClientImpl.getInstance(config, httpClient);
+    }
+
+    @Override
+    public WorkerHandle submit(ExecutionBatch batch, WorkerEventListener listener) {
+        Objects.requireNonNull(batch, "batch must not be null");
+        Objects.requireNonNull(listener, "listener must not be null");
+
+        WorkerId workerId = new WorkerId(WORKER_ID_PREFIX + workerSequence.incrementAndGet());
+        DockerContainerWorkerHandle handle = new DockerContainerWorkerHandle(dockerClient, workerId, batch.id());
+        Instant submittedAt = Instant.now();
+
+        CompletableFuture
+                .supplyAsync(() -> runWorker(workerId, batch, listener, handle), executor)
+                .whenComplete((result, error) -> completeHandle(handle, workerId, batch, listener, submittedAt, result, error));
+
+        return handle;
+    }
+
+    /**
+     * Runs the full lifecycle of one worker's container to completion,
+     * always returning a {@link WorkerResult} rather than throwing — every
+     * failure mode reachable from here (bad image, unreachable daemon,
+     * container crash mid-run) is caught and translated into
+     * {@link WorkerResult#crashed}. Executes entirely on {@link #executor}.
+     */
+    private WorkerResult runWorker(
+            WorkerId workerId, ExecutionBatch batch, WorkerEventListener listener, DockerContainerWorkerHandle handle
+    ) {
+        Instant startedAt = Instant.now();
+        String containerId = null;
+        String logTail = "";
+        DockerWorkerLogCallback logCallback = null;
+        WorkerResult result;
+        try {
+            containerId = createContainer(workerId, batch);
+            handle.containerCreated(containerId);
+
+            dockerClient.startContainerCmd(containerId).exec();
+            safeEmit(listener, new WorkerEvent.Started(workerId, Instant.now(), batch.id()));
+
+            logCallback = attachLogStream(containerId, workerId, listener);
+            int exitCode = dockerClient.waitContainerCmd(containerId)
+                    .exec(new WaitContainerResultCallback())
+                    .awaitStatusCode();
+            drainLogStream(logCallback);
+            logTail = logCallback.tailAsText();
+
+            Duration duration = Duration.between(startedAt, Instant.now());
+            result = buildResult(workerId, batch, exitCode, duration, logTail, handle.wasTerminationRequested());
+        } catch (Exception e) {
+            Duration duration = Duration.between(startedAt, Instant.now());
+            result = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(e));
+        } finally {
+            // Must run on every path, including an exception thrown between
+            // attaching the log stream and observing the container's exit
+            // (e.g. waitContainerCmd itself throwing) — otherwise the live
+            // async log subscription is left open and undrained indefinitely.
+            closeQuietly(logCallback);
+        }
+        cleanupContainer(containerId);
+        safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), result));
+        return result;
+    }
+
+    /**
+     * Defensive fallback required by {@link WorkerPort.WorkerHandle}'s
+     * contract: {@link #runWorker} is expected to always return normally
+     * (it catches every failure it can reach into a crashed
+     * {@link WorkerResult}), so {@code error} being non-null here should be
+     * rare — e.g. an {@link Error} escaping, or the executor itself failing
+     * to run the task. Even then, {@link WorkerHandle#result()} must
+     * complete with a value rather than exceptionally, so this still
+     * synthesizes a crashed result instead of propagating the failure.
+     */
+    private void completeHandle(
+            DockerContainerWorkerHandle handle, WorkerId workerId, ExecutionBatch batch,
+            WorkerEventListener listener, Instant submittedAt, WorkerResult result, Throwable error
+    ) {
+        if (error == null) {
+            handle.result().complete(result);
+            return;
+        }
+        Throwable cause = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+                ? error.getCause()
+                : error;
+        Duration duration = Duration.between(submittedAt, Instant.now());
+        WorkerResult crashed = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(cause));
+        // Complete the future before emitting the Finished event, not after:
+        // WorkerHandle#result()'s contract requires it to always complete
+        // with a value, and a listener throwing something broader than a
+        // RuntimeException here (safeEmit only swallows RuntimeException)
+        // must not be able to leave result() permanently incomplete.
+        handle.result().complete(crashed);
+        safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), crashed));
+    }
+
+    private String createContainer(WorkerId workerId, ExecutionBatch batch) {
+        CreateContainerResponse response = dockerClient.createContainerCmd(workerImage)
+                .withName(CONTAINER_NAME_PREFIX + workerId.value())
+                .withCmd(buildCommand(batch))
+                .exec();
+        return response.getId();
+    }
+
+    /**
+     * Builds the container's command as discrete argument tokens — one per
+     * {@link TestUnit#qualifiedName()} in the batch — via docker-java's
+     * structured {@code withCmd(List)} API. Test class/method names are
+     * never concatenated into a single shell string: even though they
+     * originate from this project's own internal discovery rather than
+     * untrusted external input, passing them as separate tokens avoids any
+     * command-injection surface entirely. Interpreting these tokens (e.g.
+     * invoking a specific test runner with them) is the worker image's own
+     * contract, not something this adapter assumes.
+     */
+    private static List<String> buildCommand(ExecutionBatch batch) {
+        return batch.testUnits().stream()
+                .map(TestUnit::qualifiedName)
+                .toList();
+    }
+
+    private DockerWorkerLogCallback attachLogStream(String containerId, WorkerId workerId, WorkerEventListener listener) {
+        DockerWorkerLogCallback callback = new DockerWorkerLogCallback(workerId, listener);
+        dockerClient.logContainerCmd(containerId)
+                .withStdOut(true)
+                .withStdErr(true)
+                .withFollowStream(true)
+                .withTailAll()
+                .exec(callback);
+        return callback;
+    }
+
+    /**
+     * Waits briefly for the log stream to fully drain after the container is
+     * known to have exited, so that {@link DockerWorkerLogCallback#tailAsText()}
+     * reflects the container's complete output before it is attached to a
+     * {@link FailureDetail}, then flushes any final line left with no
+     * trailing newline.
+     */
+    private static void drainLogStream(DockerWorkerLogCallback logCallback) {
+        boolean streamGenuinelyCompleted = false;
+        try {
+            streamGenuinelyCompleted = logCallback.awaitCompletion(LOG_STREAM_DRAIN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            // Only treat buffered content as a complete final line once the
+            // stream has actually signaled completion. If awaitCompletion
+            // timed out, the callback may still be receiving frames for a
+            // line that hasn't ended yet; flushing now would fabricate a
+            // line boundary that doesn't exist and could split/duplicate it.
+            if (streamGenuinelyCompleted) {
+                logCallback.flushRemaining();
+            }
+        }
+    }
+
+    /**
+     * Closes the log-stream callback's underlying subscription, if one was
+     * ever attached. Must be called on every path out of {@link #runWorker},
+     * including one where an exception was thrown before the stream was
+     * ever drained, so a live async log subscription against the daemon is
+     * never left open.
+     */
+    private static void closeQuietly(DockerWorkerLogCallback logCallback) {
+        if (logCallback == null) {
+            return;
+        }
+        try {
+            logCallback.close();
+        } catch (java.io.IOException e) {
+            // Best-effort cleanup only; does not affect the already-computed WorkerResult.
+        }
+    }
+
+    private static WorkerResult buildResult(
+            WorkerId workerId, ExecutionBatch batch, int exitCode, Duration duration, String logTail,
+            boolean terminationRequested
+    ) {
+        if (terminationRequested) {
+            // wasTerminationRequested() reflects that terminate() was called,
+            // not that it necessarily caused the container to stop — a
+            // natural completion can race a late terminate() call. The
+            // message is phrased to avoid asserting causation this adapter
+            // cannot prove from the exit code alone.
+            FailureDetail failure = new FailureDetail(
+                    null,
+                    "worker was requested to terminate around the time it finished (container exit code "
+                            + exitCode + ")",
+                    null);
+            return WorkerResult.crashed(workerId, batch.id(), List.of(), duration, failure);
+        }
+        if (exitCode == 0) {
+            List<TestResult> passed = batch.testUnits().stream()
+                    .map(unit -> TestResult.passed(unit.id(), Duration.ZERO))
+                    .toList();
+            return WorkerResult.completed(workerId, batch.id(), passed, List.of(), duration);
+        }
+        FailureDetail failure = new FailureDetail(
+                "ContainerExitCode",
+                "worker container exited with non-zero status " + exitCode,
+                logTail);
+        List<TestResult> failed = batch.testUnits().stream()
+                .map(unit -> TestResult.failed(unit.id(), Duration.ZERO, failure))
+                .toList();
+        return WorkerResult.completed(workerId, batch.id(), failed, List.of(), duration);
+    }
+
+    /**
+     * Best-effort container removal, run after the worker's result has
+     * already been determined. {@code withForce(true)} means this also kills
+     * the container first if it is somehow still running (it ordinarily
+     * is not, since this only runs after {@code waitContainerCmd} has already
+     * observed the container exit, or after the crash/exception path above).
+     * A failure here (already removed, daemon briefly unreachable) never
+     * changes the already-computed {@link WorkerResult}; it is swallowed
+     * rather than surfaced.
+     */
+    private void cleanupContainer(String containerId) {
+        if (containerId == null) {
+            return;
+        }
+        try {
+            dockerClient.removeContainerCmd(containerId).withForce(true).withRemoveVolumes(true).exec();
+        } catch (RuntimeException e) {
+            // Best-effort cleanup only; does not affect the WorkerResult
+            // already computed by the caller.
+        }
+    }
+
+    private static FailureDetail toFailureDetail(Throwable failure) {
+        String message = failure.getMessage() != null ? failure.getMessage() : failure.getClass().getName();
+        return new FailureDetail(failure.getClass().getName(), message, stackTraceOf(failure));
+    }
+
+    private static String stackTraceOf(Throwable failure) {
+        StringWriter buffer = new StringWriter();
+        failure.printStackTrace(new PrintWriter(buffer));
+        return buffer.toString();
+    }
+
+    private static void safeEmit(WorkerEventListener listener, WorkerEvent event) {
+        try {
+            listener.onEvent(event);
+        } catch (RuntimeException listenerFailure) {
+            // Per WorkerPort#submit's contract, a misbehaving listener must
+            // never be allowed to abort the worker.
+        }
+    }
+
+    private static ThreadFactory daemonThreadFactory() {
+        AtomicLong threadSequence = new AtomicLong();
+        return runnable -> {
+            Thread thread = new Thread(runnable, "docker-worker-adapter-" + threadSequence.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        };
+    }
+
+    private static String requireNonBlank(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be null or blank");
+        }
+        return value;
+    }
+}
