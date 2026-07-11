@@ -39,6 +39,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class DockerContainerWorkerHandle implements WorkerPort.WorkerHandle {
 
+    /** Grace period given to the container to stop on its own before Docker forcibly kills it. */
+    private static final int STOP_TIMEOUT_SECONDS = 10;
+
     private final DockerClient dockerClient;
     private final WorkerId workerId;
     private final BatchId batchId;
@@ -113,7 +116,7 @@ final class DockerContainerWorkerHandle implements WorkerPort.WorkerHandle {
     private void issueStopIfNeeded() {
         if (stopIssued.compareAndSet(false, true)) {
             try {
-                dockerClient.stopContainerCmd(containerId).withTimeout(10).exec();
+                dockerClient.stopContainerCmd(containerId).withTimeout(STOP_TIMEOUT_SECONDS).exec();
             } catch (RuntimeException e) {
                 // Best-effort: the container may not have been running yet,
                 // may already have stopped/exited on its own, or the daemon

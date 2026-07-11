@@ -4,7 +4,6 @@ import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
 import com.github.dockerjava.api.model.Bind;
-import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.Volume;
 import com.github.dockerjava.core.DefaultDockerClientConfig;
@@ -13,45 +12,38 @@ import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 import com.github.dockerjava.transport.DockerHttpClient;
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.FailureDetail;
-import org.setu.core.domain.TestResult;
 import org.setu.core.domain.TestUnit;
 import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.event.WorkerEvent;
 import org.setu.core.ports.out.WorkerPort;
 
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Collectors;
 
 /**
  * {@link WorkerPort} adapter that runs each {@link ExecutionBatch} inside its
  * own Docker container, using the {@code docker-java} client (httpclient5
  * transport).
  *
- * <p><b>Per-test result granularity.</b> After a worker container exits, this
- * adapter reads each of the batch's classes' real Surefire XML report (see
- * {@link SurefireReportReader}) to recover the true per-method pass/fail/skip
- * breakdown, rather than only knowing whether the container's exit code was
- * zero. A class that genuinely passed is reported as passed even if another
- * class in the same batch failed and dragged the container's overall exit
- * code non-zero — {@link #buildResult} only falls back to synthesizing a
- * single class-level {@link TestResult} (via {@link #synthesizeClassLevelResult})
- * for a class whose report is missing entirely, e.g. because a compile
- * failure prevented Surefire from ever running it.
+ * <p>Once a worker's container exits, turning its exit code (plus each
+ * batch class's real Surefire report) into a {@link WorkerResult} is
+ * {@link WorkerBatchResultAssembler}'s job, not this class's — see that
+ * class's Javadoc for the per-test result granularity this adapter's
+ * containers make possible.
  * <p>A container that never got the chance to run any tests at all — the image
  * fails to pull, {@code docker create}/{@code docker start} itself throws, the
  * daemon is unreachable, etc. — is a <b>worker crash</b>
@@ -82,12 +74,6 @@ import java.util.stream.Collectors;
  * the project mounted at {@value #CONTAINER_PROJECT_DIR}; this adapter itself
  * never inspects the project's build tool or invokes it directly, only the
  * worker image does.
- *
- * <p>Per-test {@link TestResult#duration()} reflects Surefire's own reported
- * time for that method when a report was read; a class-level result
- * synthesized because no report exists falls back to {@link Duration#ZERO},
- * since only the whole container's run time is known in that case
- * ({@link WorkerResult#duration()}), not any individual class's share of it.
  *
  * <p>Every method here depends only on {@link WorkerPort} and the core
  * domain/event types plus {@code docker-java}; it has no dependency on any
@@ -218,7 +204,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
     ) {
         Instant startedAt = Instant.now();
         String containerId = null;
-        String logTail = "";
+        String logTail;
         DockerWorkerLogCallback logCallback = null;
         WorkerResult result;
         try {
@@ -226,7 +212,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
             handle.containerCreated(containerId);
 
             dockerClient.startContainerCmd(containerId).exec();
-            safeEmit(listener, new WorkerEvent.Started(workerId, Instant.now(), batch.id()));
+            WorkerEventListeners.safeEmit(listener, new WorkerEvent.Started(workerId, Instant.now(), batch.id()));
 
             logCallback = attachLogStream(containerId, workerId, listener);
             int exitCode = dockerClient.waitContainerCmd(containerId)
@@ -236,7 +222,8 @@ public final class DockerWorkerAdapter implements WorkerPort {
             logTail = logCallback.tailAsText();
 
             Duration duration = Duration.between(startedAt, Instant.now());
-            result = buildResult(workerId, batch, projectPath, exitCode, duration, logTail, handle.wasTerminationRequested());
+            result = WorkerBatchResultAssembler.buildResult(
+                    workerId, batch, projectPath, exitCode, duration, logTail, handle.wasTerminationRequested());
         } catch (Exception e) {
             Duration duration = Duration.between(startedAt, Instant.now());
             result = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(e));
@@ -248,7 +235,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
             closeQuietly(logCallback);
         }
         cleanupContainer(containerId);
-        safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), result));
+        WorkerEventListeners.safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), result));
         return result;
     }
 
@@ -270,7 +257,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
             handle.result().complete(result);
             return;
         }
-        Throwable cause = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+        Throwable cause = error instanceof CompletionException && error.getCause() != null
                 ? error.getCause()
                 : error;
         Duration duration = Duration.between(submittedAt, Instant.now());
@@ -281,7 +268,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
         // RuntimeException here (safeEmit only swallows RuntimeException)
         // must not be able to leave result() permanently incomplete.
         handle.result().complete(crashed);
-        safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), crashed));
+        WorkerEventListeners.safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), crashed));
     }
 
     /**
@@ -370,89 +357,9 @@ public final class DockerWorkerAdapter implements WorkerPort {
         }
         try {
             logCallback.close();
-        } catch (java.io.IOException e) {
+        } catch (IOException e) {
             // Best-effort cleanup only; does not affect the already-computed WorkerResult.
         }
-    }
-
-    private static WorkerResult buildResult(
-            WorkerId workerId, ExecutionBatch batch, Path projectPath, int exitCode, Duration duration,
-            String logTail, boolean terminationRequested
-    ) {
-        if (terminationRequested) {
-            // wasTerminationRequested() reflects that terminate() was called,
-            // not that it necessarily caused the container to stop — a
-            // natural completion can race a late terminate() call. The
-            // message is phrased to avoid asserting causation this adapter
-            // cannot prove from the exit code alone.
-            FailureDetail failure = new FailureDetail(
-                    null,
-                    "worker was requested to terminate around the time it finished (container exit code "
-                            + exitCode + ")",
-                    null);
-            return WorkerResult.crashed(workerId, batch.id(), List.of(), duration, failure);
-        }
-        List<TestResult> results = collectTestResults(batch, projectPath, exitCode, logTail);
-        return WorkerResult.completed(workerId, batch.id(), results, List.of(), duration);
-    }
-
-    /**
-     * Builds the batch's test results one {@link TestUnit} at a time,
-     * preferring that unit's real Surefire report — recovering true
-     * per-method pass/fail/skip outcomes — and falling back to
-     * {@link #synthesizeClassLevelResult} only when no report exists for it.
-     *
-     * @param batch       the batch that ran in this container
-     * @param projectPath the host project root passed to {@link #submit},
-     *                    where Surefire reports are read from (see
-     *                    {@link SurefireReportReader})
-     * @param exitCode    the container's exit code, used only by the
-     *                    class-level fallback
-     * @param logTail     the container's captured log tail, attached to the
-     *                    class-level fallback's {@link FailureDetail}
-     */
-    private static List<TestResult> collectTestResults(
-            ExecutionBatch batch, Path projectPath, int exitCode, String logTail
-    ) {
-        List<TestResult> results = new ArrayList<>();
-        for (TestUnit unit : batch.testUnits()) {
-            Optional<List<TestResult>> classReport =
-                    SurefireReportReader.read(projectPath, unit.testClassName());
-            if (classReport.isEmpty()) {
-                results.add(synthesizeClassLevelResult(unit, exitCode, logTail));
-                continue;
-            }
-            if (!unit.isMethodLevel()) {
-                results.addAll(classReport.get());
-                continue;
-            }
-            // A method-level TestUnit only wants the one matching <testcase>
-            // out of its class's full report, not every method in the class.
-            classReport.get().stream()
-                    .filter(result -> result.testUnitId().value().equals(unit.qualifiedName()))
-                    .findFirst()
-                    .ifPresentOrElse(results::add, () -> results.add(synthesizeClassLevelResult(unit, exitCode, logTail)));
-        }
-        return results;
-    }
-
-    /**
-     * Falls back to one class-level result derived purely from the
-     * container's exit code, exactly as this adapter always used to before
-     * it could read real Surefire reports — used only when a unit's report
-     * is entirely missing (e.g. a compile failure prevented Surefire from
-     * ever running it).
-     */
-    private static TestResult synthesizeClassLevelResult(TestUnit unit, int exitCode, String logTail) {
-        if (exitCode == 0) {
-            return TestResult.passed(unit.id(), Duration.ZERO);
-        }
-        FailureDetail failure = new FailureDetail(
-                "ContainerExitCode",
-                "worker container exited with non-zero status " + exitCode
-                        + " and no Surefire report was found for " + unit.testClassName(),
-                logTail);
-        return TestResult.failed(unit.id(), Duration.ZERO, failure);
     }
 
     /**
@@ -486,15 +393,6 @@ public final class DockerWorkerAdapter implements WorkerPort {
         StringWriter buffer = new StringWriter();
         failure.printStackTrace(new PrintWriter(buffer));
         return buffer.toString();
-    }
-
-    private static void safeEmit(WorkerEventListener listener, WorkerEvent event) {
-        try {
-            listener.onEvent(event);
-        } catch (RuntimeException listenerFailure) {
-            // Per WorkerPort#submit's contract, a misbehaving listener must
-            // never be allowed to abort the worker.
-        }
     }
 
     private static ThreadFactory daemonThreadFactory() {

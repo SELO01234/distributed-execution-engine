@@ -24,9 +24,10 @@ import java.util.Set;
  * under the classpath resource directory {@code docker/worker/<runner>/}
  * (currently {@code Dockerfile} and {@code run-tests.sh} for {@code "maven"},
  * see {@code src/main/resources/docker/worker/maven/}), built into an image
- * tagged per {@link #imageTagFor(String)}. Adding a future runner means
- * adding its own {@code docker/worker/<runner>/} resource directory, not
- * changing this class.
+ * tagged per {@link #imageTagFor(String)}. A future runner is expected to
+ * bundle the same {@code Dockerfile}/{@code run-tests.sh} shape under its
+ * own {@code docker/worker/<runner>/} resource directory; {@link #BUILD_CONTEXT_FILES}
+ * would need extending if that shape ever changes.
  *
  * <p>This is deliberately not part of {@link DockerWorkerAdapter} itself:
  * the adapter only ever runs containers from an image it is given: this
@@ -103,8 +104,14 @@ public final class DockerWorkerImageProvisioner {
      */
     private Path extractBuildContext(String runner) {
         String resourceDir = RESOURCE_ROOT + runner + "/";
+        Path tempDir;
         try {
-            Path tempDir = Files.createTempDirectory("build-runner-worker-image-");
+            tempDir = Files.createTempDirectory("build-runner-worker-image-");
+        } catch (IOException e) {
+            throw new WorkerImageProvisioningException(
+                    "failed to create a temporary build-context directory for runner '" + runner + "'", e);
+        }
+        try {
             for (String fileName : BUILD_CONTEXT_FILES) {
                 copyResource(resourceDir + fileName, tempDir.resolve(fileName));
             }
@@ -125,16 +132,25 @@ public final class DockerWorkerImageProvisioner {
         }
     }
 
+    /**
+     * Runs the build and blocks until a completed image is actually
+     * confirmed. Deliberately uses {@link BuildImageResultCallback#awaitImageId()}
+     * rather than {@code awaitCompletion()}: the Docker build API streams a
+     * failed {@code RUN} step as an ordinary {@code {"error": "..."}} item
+     * followed by a normal stream completion, not an HTTP-level error, so
+     * {@code awaitCompletion()} returns normally even when the build
+     * genuinely failed and produced no image — verified against a live
+     * daemon with a deliberately broken Dockerfile. {@code awaitImageId()}
+     * inspects that same stream for a build-success indicator and throws if
+     * one was never seen, which is the only way this method can tell a
+     * failed build from a successful one.
+     */
     private void buildImage(Path buildContext, String imageTag) {
         try {
             dockerClient.buildImageCmd(buildContext.toFile())
                     .withTags(Set.of(imageTag))
                     .exec(new BuildImageResultCallback())
-                    .awaitCompletion();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new WorkerImageProvisioningException(
-                    "interrupted while building worker image '" + imageTag + "'", e);
+                    .awaitImageId();
         } catch (RuntimeException e) {
             throw new WorkerImageProvisioningException(
                     "failed to build worker image '" + imageTag + "': " + e.getMessage(), e);

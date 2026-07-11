@@ -59,7 +59,7 @@ final class SurefireReportReader {
         try {
             Document document = parse(reportFile);
             return Optional.of(parseTestCases(document, className));
-        } catch (SAXException | IOException | ParserConfigurationException | RuntimeException e) {
+        } catch (SAXException | IOException | ParserConfigurationException e) {
             // A malformed or partially-written report (e.g. the process was
             // killed mid-write) should not fail the whole batch — the caller
             // falls back to a class-level synthesized result instead.

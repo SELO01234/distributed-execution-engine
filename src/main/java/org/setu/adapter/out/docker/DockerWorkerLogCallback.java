@@ -93,13 +93,10 @@ final class DockerWorkerLogCallback extends ResultCallback.Adapter<Frame> {
         if (tail.size() > MAX_TAIL_LINES) {
             tail.removeFirst();
         }
-        try {
-            listener.onEvent(new WorkerEvent.LogOutput(workerId, Instant.now(), line));
-        } catch (RuntimeException listenerFailure) {
-            // A listener must never be able to abort the worker; the log
-            // line is still retained in the tail buffer above even though
-            // delivery to the listener failed.
-        }
+        // A listener must never be able to abort the worker; the log line is
+        // still retained in the tail buffer above even if delivery below
+        // fails.
+        WorkerEventListeners.safeEmit(listener, new WorkerEvent.LogOutput(workerId, Instant.now(), line));
     }
 
     private static String stripTrailingCarriageReturn(String line) {
