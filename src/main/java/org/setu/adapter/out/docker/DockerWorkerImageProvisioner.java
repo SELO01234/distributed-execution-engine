@@ -1,0 +1,157 @@
+package org.setu.adapter.out.docker;
+
+import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.command.BuildImageResultCallback;
+import com.github.dockerjava.api.exception.NotFoundException;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Ensures the Docker image a {@link DockerWorkerAdapter} needs is present on
+ * the Docker host, building it from a Dockerfile bundled on the classpath if
+ * it is not — so a first-time user never has to run a manual
+ * {@code docker build} themselves before {@code build-runner} works.
+ *
+ * <p>Each supported {@code --runner} value has its own bundled build context
+ * under the classpath resource directory {@code docker/worker/<runner>/}
+ * (currently {@code Dockerfile} and {@code run-tests.sh} for {@code "maven"},
+ * see {@code src/main/resources/docker/worker/maven/}), built into an image
+ * tagged per {@link #imageTagFor(String)}. Adding a future runner means
+ * adding its own {@code docker/worker/<runner>/} resource directory, not
+ * changing this class.
+ *
+ * <p>This is deliberately not part of {@link DockerWorkerAdapter} itself:
+ * the adapter only ever runs containers from an image it is given: this
+ * class is the one place responsible for making sure that image exists
+ * before the adapter is even constructed, as a composition-root-level
+ * concern.
+ */
+public final class DockerWorkerImageProvisioner {
+
+    /** Repository every runner's worker image is tagged under; see {@link #imageTagFor(String)}. */
+    public static final String IMAGE_REPOSITORY = "build-runner/worker";
+
+    private static final String RESOURCE_ROOT = "docker/worker/";
+    private static final List<String> BUILD_CONTEXT_FILES = List.of("Dockerfile", "run-tests.sh");
+
+    private final DockerClient dockerClient;
+
+    public DockerWorkerImageProvisioner(DockerClient dockerClient) {
+        this.dockerClient = Objects.requireNonNull(dockerClient, "dockerClient must not be null");
+    }
+
+    /**
+     * @return the image tag {@code runner}'s worker containers should run
+     * from, e.g. {@code "build-runner/worker:maven"}
+     */
+    public static String imageTagFor(String runner) {
+        return IMAGE_REPOSITORY + ":" + runner;
+    }
+
+    /**
+     * Builds {@code runner}'s worker image if it is not already present on
+     * the Docker host; otherwise does nothing. Cheap and safe to call on
+     * every invocation of the application — checking existence is a single
+     * lightweight daemon call, and an already-built image is reused rather
+     * than rebuilt.
+     *
+     * @param runner the runner whose bundled build context to use (e.g.
+     *               {@code "maven"})
+     * @throws WorkerImageProvisioningException if no build context is
+     *                                           bundled for {@code runner},
+     *                                           or the Docker daemon
+     *                                           rejected the build
+     */
+    public void ensureImageAvailable(String runner) {
+        Objects.requireNonNull(runner, "runner must not be null");
+        String imageTag = imageTagFor(runner);
+        if (imageExists(imageTag)) {
+            return;
+        }
+        Path buildContext = extractBuildContext(runner);
+        try {
+            buildImage(buildContext, imageTag);
+        } finally {
+            deleteRecursivelyQuietly(buildContext);
+        }
+    }
+
+    private boolean imageExists(String imageTag) {
+        try {
+            dockerClient.inspectImageCmd(imageTag).exec();
+            return true;
+        } catch (NotFoundException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Copies this runner's bundled build-context resources into a fresh temp
+     * directory. A real filesystem directory is required here rather than
+     * reading resources directly, since {@link DockerClient#buildImageCmd(java.io.File)}
+     * needs an actual base directory to send as the build context — resources
+     * bundled inside this application's own jar are not addressable as
+     * {@link java.io.File}s.
+     */
+    private Path extractBuildContext(String runner) {
+        String resourceDir = RESOURCE_ROOT + runner + "/";
+        try {
+            Path tempDir = Files.createTempDirectory("build-runner-worker-image-");
+            for (String fileName : BUILD_CONTEXT_FILES) {
+                copyResource(resourceDir + fileName, tempDir.resolve(fileName));
+            }
+            return tempDir;
+        } catch (IOException e) {
+            throw new WorkerImageProvisioningException(
+                    "no bundled Docker build context for runner '" + runner + "'", e);
+        }
+    }
+
+    private void copyResource(String resourcePath, Path target) throws IOException {
+        ClassLoader classLoader = DockerWorkerImageProvisioner.class.getClassLoader();
+        try (InputStream in = classLoader.getResourceAsStream(resourcePath)) {
+            if (in == null) {
+                throw new IOException("missing bundled resource: " + resourcePath);
+            }
+            Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private void buildImage(Path buildContext, String imageTag) {
+        try {
+            dockerClient.buildImageCmd(buildContext.toFile())
+                    .withTags(Set.of(imageTag))
+                    .exec(new BuildImageResultCallback())
+                    .awaitCompletion();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new WorkerImageProvisioningException(
+                    "interrupted while building worker image '" + imageTag + "'", e);
+        } catch (RuntimeException e) {
+            throw new WorkerImageProvisioningException(
+                    "failed to build worker image '" + imageTag + "': " + e.getMessage(), e);
+        }
+    }
+
+    private static void deleteRecursivelyQuietly(Path directory) {
+        try (var paths = Files.walk(directory)) {
+            paths.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException e) {
+                    // Best-effort cleanup only; a leftover temp directory does not affect correctness.
+                }
+            });
+        } catch (IOException e) {
+            // Best-effort cleanup only.
+        }
+    }
+}

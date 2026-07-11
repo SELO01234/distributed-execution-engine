@@ -4,6 +4,7 @@ import com.github.dockerjava.api.DockerClient;
 import org.setu.adapter.in.cli.BuildRunnerCommand;
 import org.setu.adapter.out.console.ConsoleRenderingAdapter;
 import org.setu.adapter.out.docker.DockerWorkerAdapter;
+import org.setu.adapter.out.docker.DockerWorkerImageProvisioner;
 import org.setu.adapter.out.maven.MavenProjectAnalysisAdapter;
 import org.setu.adapter.out.maven.MavenTestDiscoveryAdapter;
 import org.setu.core.ports.in.RunExecutionUseCase;
@@ -35,6 +36,13 @@ import java.io.UncheckedIOException;
  * BuildRunnerCommand}'s currently supported {@code --runner} values. Adding
  * a future runner means adding its adapters and selecting between them here,
  * not changing the core.
+ *
+ * <p>{@link BuildRunnerCommand} is given a use-case <em>factory</em> rather
+ * than an already-built {@link RunExecutionUseCase}, since which worker image
+ * to use isn't known until {@code --runner} is parsed. The factory is where
+ * {@link DockerWorkerImageProvisioner} ensures that runner's worker image
+ * exists — building it from a bundled Dockerfile on first use — before the
+ * {@link DockerWorkerAdapter} that depends on it is even constructed.
  */
 public final class Main {
 
@@ -44,8 +52,7 @@ public final class Main {
     public static void main(String[] args) {
         int exitCode;
         try (DockerClient dockerClient = DockerWorkerAdapter.createDefaultDockerClient()) {
-            RunExecutionUseCase runExecutionUseCase = buildUseCase(dockerClient);
-            exitCode = BuildRunnerCommand.run(runExecutionUseCase, args);
+            exitCode = BuildRunnerCommand.run(runner -> buildUseCase(dockerClient, runner), args);
         } catch (IOException e) {
             throw new UncheckedIOException("failed to close Docker client", e);
         }
@@ -53,14 +60,18 @@ public final class Main {
     }
 
     /**
-     * Assembles the concrete output adapters and core services into a single
+     * Ensures {@code runner}'s worker image is available, then assembles the
+     * concrete output adapters and core services into a single
      * {@link RunExecutionUseCase}, mirroring the dependency graph documented
      * in CLAUDE.md's "High-Level Architecture" diagram.
      */
-    private static RunExecutionUseCase buildUseCase(DockerClient dockerClient) {
+    private static RunExecutionUseCase buildUseCase(DockerClient dockerClient, String runner) {
+        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable(runner);
+        String workerImage = DockerWorkerImageProvisioner.imageTagFor(runner);
+
         ProjectAnalysisPort projectAnalysisPort = new MavenProjectAnalysisAdapter();
         TestDiscoveryPort testDiscoveryPort = new MavenTestDiscoveryAdapter();
-        WorkerPort workerPort = new DockerWorkerAdapter(dockerClient);
+        WorkerPort workerPort = new DockerWorkerAdapter(dockerClient, workerImage);
         ReportingPort reportingPort = new ConsoleRenderingAdapter();
 
         SchedulingEngine schedulingEngine = new SchedulingEngine(new EvenDistributionStrategy());

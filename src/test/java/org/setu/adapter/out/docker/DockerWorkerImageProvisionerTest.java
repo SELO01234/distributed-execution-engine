@@ -1,0 +1,115 @@
+package org.setu.adapter.out.docker;
+
+import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.async.ResultCallback;
+import com.github.dockerjava.api.command.BuildImageCmd;
+import com.github.dockerjava.api.command.InspectImageCmd;
+import com.github.dockerjava.api.command.InspectImageResponse;
+import com.github.dockerjava.api.exception.NotFoundException;
+import com.github.dockerjava.api.model.BuildResponseItem;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.io.File;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * Exercises {@link DockerWorkerImageProvisioner} entirely against a mocked
+ * {@link DockerClient} — no live Docker daemon is required.
+ */
+class DockerWorkerImageProvisionerTest {
+
+    private static final String IMAGE_TAG = "build-runner/worker:maven";
+
+    @Test
+    void doesNothingWhenTheImageAlreadyExists() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        InspectImageCmd inspectCmd = mock(InspectImageCmd.class);
+        when(dockerClient.inspectImageCmd(IMAGE_TAG)).thenReturn(inspectCmd);
+        when(inspectCmd.exec()).thenReturn(mock(InspectImageResponse.class));
+
+        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven");
+
+        verify(dockerClient, never()).buildImageCmd(any(File.class));
+    }
+
+    @Test
+    void buildsTheImageFromBundledResourcesWhenMissingAndCleansUpTheTempBuildContext() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubImageMissing(dockerClient);
+
+        BuildImageCmd buildCmd = mock(BuildImageCmd.class, RETURNS_SELF);
+        ArgumentCaptor<File> buildContextCaptor = ArgumentCaptor.forClass(File.class);
+        when(dockerClient.buildImageCmd(buildContextCaptor.capture())).thenReturn(buildCmd);
+
+        // Checked from inside the exec() stub, not after ensureImageAvailable()
+        // returns: the temp build context is deleted in a finally block before
+        // that method returns, so by then it is already gone.
+        AtomicBoolean buildContextHadBundledFiles = new AtomicBoolean(false);
+        doAnswer(invocation -> {
+            File buildContext = buildContextCaptor.getValue();
+            buildContextHadBundledFiles.set(
+                    new File(buildContext, "Dockerfile").isFile() && new File(buildContext, "run-tests.sh").isFile());
+            ResultCallback<BuildResponseItem> callback = invocation.getArgument(0);
+            callback.onStart(() -> { });
+            callback.onComplete();
+            return callback;
+        }).when(buildCmd).exec(any());
+
+        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven");
+
+        verify(buildCmd).withTags(Set.of(IMAGE_TAG));
+        assertTrue(buildContextHadBundledFiles.get(),
+                "Dockerfile and run-tests.sh should have been extracted into the build context before the build");
+        assertFalse(buildContextCaptor.getValue().exists(), "temp build context should be deleted after the build");
+    }
+
+    @Test
+    void wrapsABuildFailureInAWorkerImageProvisioningException() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubImageMissing(dockerClient);
+
+        BuildImageCmd buildCmd = mock(BuildImageCmd.class, RETURNS_SELF);
+        when(dockerClient.buildImageCmd(any(File.class))).thenReturn(buildCmd);
+        doAnswer(invocation -> {
+            ResultCallback<BuildResponseItem> callback = invocation.getArgument(0);
+            callback.onStart(() -> { });
+            callback.onError(new RuntimeException("no space left on device"));
+            return callback;
+        }).when(buildCmd).exec(any());
+
+        WorkerImageProvisioningException thrown = assertThrows(WorkerImageProvisioningException.class,
+                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven"));
+
+        assertTrue(thrown.getMessage().contains("no space left on device"));
+    }
+
+    @Test
+    void throwsForARunnerWithNoBundledBuildContext() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        InspectImageCmd inspectCmd = mock(InspectImageCmd.class);
+        when(dockerClient.inspectImageCmd("build-runner/worker:gradle")).thenReturn(inspectCmd);
+        when(inspectCmd.exec()).thenThrow(new NotFoundException("no such image"));
+
+        assertThrows(WorkerImageProvisioningException.class,
+                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("gradle"));
+    }
+
+    private static void stubImageMissing(DockerClient dockerClient) {
+        InspectImageCmd inspectCmd = mock(InspectImageCmd.class);
+        when(dockerClient.inspectImageCmd(IMAGE_TAG)).thenReturn(inspectCmd);
+        when(inspectCmd.exec()).thenThrow(new NotFoundException("no such image"));
+    }
+}

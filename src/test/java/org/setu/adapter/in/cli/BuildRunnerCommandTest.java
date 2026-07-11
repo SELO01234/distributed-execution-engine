@@ -16,6 +16,7 @@ import picocli.CommandLine;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -162,8 +163,32 @@ class BuildRunnerCommandTest {
         assertTrue(useCase.invoked);
     }
 
+    @Test
+    void useCaseFactoryReceivesTheValidatedRunner(@TempDir Path path) {
+        FakeRunExecutionUseCase useCase = new FakeRunExecutionUseCase();
+        useCase.summaryToReturn = successfulSummary();
+        List<String> runnersSeen = new ArrayList<>();
+
+        int exitCode = BuildRunnerCommand.run(runner -> {
+            runnersSeen.add(runner);
+            return useCase;
+        }, "--path=" + path, "--runner=maven");
+
+        assertEquals(BuildRunnerCommand.EXIT_SUCCESS, exitCode);
+        assertEquals(List.of("maven"), runnersSeen);
+    }
+
+    @Test
+    void factoryFailureIsMappedToConfigurationErrorWithoutInvokingAnyUseCase(@TempDir Path path) {
+        int exitCode = BuildRunnerCommand.run(runner -> {
+            throw new IllegalStateException("failed to build worker image");
+        }, "--path=" + path, "--runner=maven");
+
+        assertEquals(BuildRunnerCommand.EXIT_CONFIGURATION_ERROR, exitCode);
+    }
+
     private static int execute(RunExecutionUseCase useCase, String... args) {
-        return BuildRunnerCommand.run(useCase, args);
+        return BuildRunnerCommand.run(runner -> useCase, args);
     }
 
     private static ExecutionSummary successfulSummary() {

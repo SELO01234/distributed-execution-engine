@@ -68,10 +68,13 @@ import java.util.stream.Collectors;
  * is reported as a crash, per {@link WorkerEvent.Failure}'s documented
  * "crashes or is killed" case, never as every test having failed.
  *
- * <p><b>Also out of scope</b>: pulling the worker image on demand. The image
- * named by {@link #workerImage} must already be present on the Docker host;
- * if it is not, container creation fails and is reported as a worker crash
- * rather than this adapter transparently pulling it first.
+ * <p>This adapter itself never pulls or builds the image named by
+ * {@link #workerImage}: if it is not present when a container is created,
+ * that container creation fails and is reported as a worker crash. Making
+ * sure the image already exists before this adapter is even constructed —
+ * building it from a bundled Dockerfile on first use — is
+ * {@link DockerWorkerImageProvisioner}'s job, a composition-root-level
+ * concern kept deliberately separate from running containers.
  *
  * <p><b>Project source access.</b> Every container is created with two bind
  * mounts from the host: {@code projectPath} (as given to {@link #submit}) at

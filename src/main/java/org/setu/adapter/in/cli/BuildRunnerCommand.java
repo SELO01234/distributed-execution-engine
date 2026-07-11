@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
 
 /**
  * The CLI input adapter for build-runner, e.g.
@@ -37,18 +38,17 @@ import java.util.concurrent.Callable;
  *
  * <p><b>Design note on {@code --runner}.</b> {@link ExecutionRequest}
  * deliberately has no runner/build-tool field: which concrete output
- * adapters (Maven, etc.) get wired in behind {@code ProjectAnalysisPort} and
- * {@code TestDiscoveryPort} is a composition-root concern, not something the
- * core use case branches on. Today, no output adapters exist yet, so this
- * class is constructed with an already-assembled {@link RunExecutionUseCase}
- * and never constructs or selects an adapter itself. The {@code --runner}
- * flag is validated here purely at the CLI boundary — so users get an
- * immediate, clear error for a value build-runner does not yet support —
- * but its value is not otherwise threaded anywhere. <b>This is the seam</b>
- * where a future composition root, once concrete Maven/Docker/console
- * adapters exist, will read {@code --runner} to decide which adapters to
- * assemble into the {@code RunExecutionUseCase} passed to this class's
- * constructor.
+ * adapters get wired in behind {@code ProjectAnalysisPort} and
+ * {@code TestDiscoveryPort} — and which worker image a Docker-based
+ * {@code WorkerPort} needs provisioned — is a composition-root concern, not
+ * something the core use case branches on. This class only validates that
+ * {@code --runner} names a value build-runner currently supports; once
+ * argument-level validation passes, {@link #call()} passes the validated
+ * runner to {@link #useCaseFactory}, which the composition root supplies to
+ * assemble (and, if needed, provision one-time setup for) the concrete
+ * {@link RunExecutionUseCase} for that runner. This keeps adapter selection
+ * and any one-time setup work — e.g. building a missing Docker worker image
+ * — out of this class entirely.
  *
  * <p><b>Exit code convention</b> (see the {@code EXIT_*} constants):
  * <ul>
@@ -123,7 +123,7 @@ public final class BuildRunnerCommand implements Callable<Integer> {
 
     private static final int DEFAULT_MAX_PARALLEL_WORKERS = 4;
 
-    private final RunExecutionUseCase runExecutionUseCase;
+    private final Function<String, RunExecutionUseCase> useCaseFactory;
 
     @Option(
             names = "--path",
@@ -157,38 +157,41 @@ public final class BuildRunnerCommand implements Callable<Integer> {
     private boolean failFast;
 
     /**
-     * @param runExecutionUseCase the already-assembled use case this adapter
-     *                            delegates every invocation to; must not be
-     *                            {@code null}
+     * @param useCaseFactory builds the {@link RunExecutionUseCase} to run
+     *                       against, given the validated {@code --runner}
+     *                       value; invoked at most once per {@link #call()},
+     *                       after argument-level validation passes. May
+     *                       perform one-time setup for that runner (e.g. a
+     *                       composition root provisioning a Docker worker
+     *                       image); must not be {@code null}
      */
-    public BuildRunnerCommand(RunExecutionUseCase runExecutionUseCase) {
-        this.runExecutionUseCase = Objects.requireNonNull(runExecutionUseCase, "runExecutionUseCase must not be null");
+    public BuildRunnerCommand(Function<String, RunExecutionUseCase> useCaseFactory) {
+        this.useCaseFactory = Objects.requireNonNull(useCaseFactory, "useCaseFactory must not be null");
     }
 
     /**
-     * Parses {@code args} and runs a single build-runner invocation against
-     * {@code runExecutionUseCase}, returning the process exit code per this
-     * class's documented convention.
+     * Parses {@code args} and runs a single build-runner invocation,
+     * returning the process exit code per this class's documented
+     * convention.
      *
-     * <p>This is the seam a future composition root will call once concrete
-     * output adapters exist to assemble a real {@link RunExecutionUseCase}
-     * (see the class-level design note on {@code --runner}); it is not wired
-     * into {@code Main} yet.
-     *
-     * @param runExecutionUseCase the use case to invoke
-     * @param args                the raw process arguments
+     * @param useCaseFactory builds the use case to invoke, given the
+     *                       validated {@code --runner} value (see the
+     *                       class-level design note on {@code --runner})
+     * @param args           the raw process arguments
      * @return the process exit code
      */
-    public static int run(RunExecutionUseCase runExecutionUseCase, String... args) {
-        return new CommandLine(new BuildRunnerCommand(runExecutionUseCase)).execute(args);
+    public static int run(Function<String, RunExecutionUseCase> useCaseFactory, String... args) {
+        return new CommandLine(new BuildRunnerCommand(useCaseFactory)).execute(args);
     }
 
     /**
-     * Argument-level-validates the parsed options, invokes {@link
-     * RunExecutionUseCase#run}, and translates the outcome into an exit code.
+     * Argument-level-validates the parsed options, resolves {@link #useCaseFactory}
+     * for the validated {@code --runner}, invokes {@link RunExecutionUseCase#run},
+     * and translates the outcome into an exit code.
      *
      * <p>Contains no scheduling logic: every decision here is either "is this
-     * argument well-formed" or "which exit code does this outcome map to".
+     * argument well-formed", "could the use case for this runner be
+     * prepared", or "which exit code does this outcome map to".
      *
      * @return one of the {@code EXIT_*} constants
      */
@@ -197,6 +200,14 @@ public final class BuildRunnerCommand implements Callable<Integer> {
         String validationError = validate();
         if (validationError != null) {
             System.err.println(validationError);
+            return EXIT_CONFIGURATION_ERROR;
+        }
+
+        RunExecutionUseCase runExecutionUseCase;
+        try {
+            runExecutionUseCase = useCaseFactory.apply(runner);
+        } catch (RuntimeException e) {
+            System.err.println("build-runner: could not prepare runner '" + runner + "': " + e.getMessage());
             return EXIT_CONFIGURATION_ERROR;
         }
 
