@@ -17,6 +17,7 @@ import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.StreamType;
 import com.github.dockerjava.api.model.WaitResponse;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.setu.core.domain.BatchId;
 import org.setu.core.domain.ExecutionBatch;
@@ -28,8 +29,10 @@ import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.event.WorkerEvent;
 import org.setu.core.ports.out.WorkerPort;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -131,6 +134,86 @@ class DockerWorkerAdapterTest {
         assertEquals(2, result.failedCount());
         result.testResults().forEach(testResult ->
                 assertTrue(testResult.failureDetail().orElseThrow().message().contains("non-zero status 1")));
+    }
+
+    @Test
+    void realSurefireReportsOverrideTheExitCodeSynthesisSoAPassingClassStaysPassedEvenWhenAnotherClassInTheBatchFails(
+            @TempDir Path projectPath
+    ) throws Exception {
+        ExecutionBatch batch = new ExecutionBatch(new BatchId("batch-multi"), List.of(
+                TestUnit.ofClass(new TestUnitId("com.example.GoodTest"), "com.example.GoodTest"),
+                TestUnit.ofClass(new TestUnitId("com.example.BadTest"), "com.example.BadTest")));
+        writeSurefireReport(projectPath, "com.example.GoodTest", """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <testsuite name="com.example.GoodTest" tests="1" failures="0" errors="0" skipped="0" time="0.01">
+                    <testcase name="passes" classname="com.example.GoodTest" time="0.01"/>
+                </testsuite>
+                """);
+        writeSurefireReport(projectPath, "com.example.BadTest", """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <testsuite name="com.example.BadTest" tests="1" failures="1" errors="0" skipped="0" time="0.02">
+                    <testcase name="fails" classname="com.example.BadTest" time="0.02">
+                        <failure message="boom" type="org.opentest4j.AssertionFailedError">boom</failure>
+                    </testcase>
+                </testsuite>
+                """);
+
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubCreateContainer(dockerClient, CONTAINER_ID);
+        stubStartContainer(dockerClient, CONTAINER_ID);
+        stubLogStream(dockerClient, CONTAINER_ID);
+        // --fail-at-end makes the overall Maven exit code non-zero because
+        // BadTest failed, even though GoodTest genuinely passed.
+        stubWaitContainer(dockerClient, CONTAINER_ID, 1);
+        stubRemoveContainer(dockerClient, CONTAINER_ID);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, projectPath, event -> { });
+        WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
+
+        assertFalse(result.isCrashed());
+        assertEquals(2, result.testResults().size());
+        assertEquals(1, result.passedCount(),
+                "GoodTest's real report should mark it passed despite the container's non-zero exit code");
+        assertEquals(1, result.failedCount());
+        TestResult good = result.testResults().stream()
+                .filter(r -> r.testUnitId().value().equals("com.example.GoodTest#passes"))
+                .findFirst().orElseThrow();
+        assertEquals(TestOutcome.PASSED, good.outcome());
+        TestResult bad = result.testResults().stream()
+                .filter(r -> r.testUnitId().value().equals("com.example.BadTest#fails"))
+                .findFirst().orElseThrow();
+        assertEquals(TestOutcome.FAILED, bad.outcome());
+        assertEquals("boom", bad.failureDetail().orElseThrow().message());
+    }
+
+    @Test
+    void fallsBackToClassLevelSynthesisWhenNoSurefireReportExistsForAUnit(@TempDir Path projectPath) throws Exception {
+        // projectPath has no target/surefire-reports at all, simulating a
+        // compile failure that prevented Surefire from ever running.
+        ExecutionBatch batch = singleUnitBatch("batch-a", "com.example.NeverCompiledTest");
+
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubCreateContainer(dockerClient, CONTAINER_ID);
+        stubStartContainer(dockerClient, CONTAINER_ID);
+        stubLogStream(dockerClient, CONTAINER_ID, "compilation failure");
+        stubWaitContainer(dockerClient, CONTAINER_ID, 1);
+        stubRemoveContainer(dockerClient, CONTAINER_ID);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, projectPath, event -> { });
+        WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
+
+        assertFalse(result.isCrashed());
+        assertEquals(1, result.testResults().size());
+        assertEquals(TestOutcome.FAILED, result.testResults().get(0).outcome());
+        assertTrue(result.testResults().get(0).failureDetail().orElseThrow().message().contains("no Surefire report was found"));
+    }
+
+    private static void writeSurefireReport(Path projectPath, String className, String xml) throws IOException {
+        Path reportDir = projectPath.resolve("target/surefire-reports");
+        Files.createDirectories(reportDir);
+        Files.writeString(reportDir.resolve("TEST-" + className + ".xml"), xml);
     }
 
     @Test

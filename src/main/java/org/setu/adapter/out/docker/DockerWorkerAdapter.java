@@ -25,8 +25,10 @@ import java.io.StringWriter;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -40,24 +42,17 @@ import java.util.stream.Collectors;
  * own Docker container, using the {@code docker-java} client (httpclient5
  * transport).
  *
- * <p><b>Known, documented simplification — no per-test result parsing.</b>
- * Determining a genuine per-test pass/fail breakdown would require parsing
- * Surefire XML reports (or an equivalent structured test-result format) from
- * inside the container after it finishes, which is out of scope for this
- * pass. Instead, this adapter runs the container with a command built from
- * the batch's test units (see {@link #buildCommand}) and derives the whole
- * batch's outcome purely from the container's exit code:
- * <ul>
- *     <li>exit code {@code 0} &rarr; every {@link TestUnit} in the batch is
- *     reported via {@link TestResult#passed};</li>
- *     <li>any other exit code &rarr; every {@link TestUnit} in the batch is
- *     reported via {@link TestResult#failed}, carrying a {@link FailureDetail}
- *     built from the exit code and the captured tail of the container's log
- *     output. This is the whole batch being marked failed, not a synthesized
- *     per-test breakdown — this adapter has no way to know which specific
- *     test(s) within the batch actually failed, so it does not pretend to.</li>
- * </ul>
- * A container that never got the chance to run any tests at all — the image
+ * <p><b>Per-test result granularity.</b> After a worker container exits, this
+ * adapter reads each of the batch's classes' real Surefire XML report (see
+ * {@link SurefireReportReader}) to recover the true per-method pass/fail/skip
+ * breakdown, rather than only knowing whether the container's exit code was
+ * zero. A class that genuinely passed is reported as passed even if another
+ * class in the same batch failed and dragged the container's overall exit
+ * code non-zero — {@link #buildResult} only falls back to synthesizing a
+ * single class-level {@link TestResult} (via {@link #synthesizeClassLevelResult})
+ * for a class whose report is missing entirely, e.g. because a compile
+ * failure prevented Surefire from ever running it.
+ * <p>A container that never got the chance to run any tests at all — the image
  * fails to pull, {@code docker create}/{@code docker start} itself throws, the
  * daemon is unreachable, etc. — is a <b>worker crash</b>
  * ({@link WorkerResult#crashed}), which is distinct from every test in the
@@ -88,10 +83,11 @@ import java.util.stream.Collectors;
  * never inspects the project's build tool or invokes it directly, only the
  * worker image does.
  *
- * <p>Per-test {@link TestResult#duration()} is reported as {@link Duration#ZERO}
- * in both branches above: without report parsing, only the whole container's
- * run time is known ({@link WorkerResult#duration()}), not any individual
- * test's share of it.
+ * <p>Per-test {@link TestResult#duration()} reflects Surefire's own reported
+ * time for that method when a report was read; a class-level result
+ * synthesized because no report exists falls back to {@link Duration#ZERO},
+ * since only the whole container's run time is known in that case
+ * ({@link WorkerResult#duration()}), not any individual class's share of it.
  *
  * <p>Every method here depends only on {@link WorkerPort} and the core
  * domain/event types plus {@code docker-java}; it has no dependency on any
@@ -240,7 +236,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
             logTail = logCallback.tailAsText();
 
             Duration duration = Duration.between(startedAt, Instant.now());
-            result = buildResult(workerId, batch, exitCode, duration, logTail, handle.wasTerminationRequested());
+            result = buildResult(workerId, batch, projectPath, exitCode, duration, logTail, handle.wasTerminationRequested());
         } catch (Exception e) {
             Duration duration = Duration.between(startedAt, Instant.now());
             result = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(e));
@@ -380,8 +376,8 @@ public final class DockerWorkerAdapter implements WorkerPort {
     }
 
     private static WorkerResult buildResult(
-            WorkerId workerId, ExecutionBatch batch, int exitCode, Duration duration, String logTail,
-            boolean terminationRequested
+            WorkerId workerId, ExecutionBatch batch, Path projectPath, int exitCode, Duration duration,
+            String logTail, boolean terminationRequested
     ) {
         if (terminationRequested) {
             // wasTerminationRequested() reflects that terminate() was called,
@@ -396,20 +392,67 @@ public final class DockerWorkerAdapter implements WorkerPort {
                     null);
             return WorkerResult.crashed(workerId, batch.id(), List.of(), duration, failure);
         }
+        List<TestResult> results = collectTestResults(batch, projectPath, exitCode, logTail);
+        return WorkerResult.completed(workerId, batch.id(), results, List.of(), duration);
+    }
+
+    /**
+     * Builds the batch's test results one {@link TestUnit} at a time,
+     * preferring that unit's real Surefire report — recovering true
+     * per-method pass/fail/skip outcomes — and falling back to
+     * {@link #synthesizeClassLevelResult} only when no report exists for it.
+     *
+     * @param batch       the batch that ran in this container
+     * @param projectPath the host project root passed to {@link #submit},
+     *                    where Surefire reports are read from (see
+     *                    {@link SurefireReportReader})
+     * @param exitCode    the container's exit code, used only by the
+     *                    class-level fallback
+     * @param logTail     the container's captured log tail, attached to the
+     *                    class-level fallback's {@link FailureDetail}
+     */
+    private static List<TestResult> collectTestResults(
+            ExecutionBatch batch, Path projectPath, int exitCode, String logTail
+    ) {
+        List<TestResult> results = new ArrayList<>();
+        for (TestUnit unit : batch.testUnits()) {
+            Optional<List<TestResult>> classReport =
+                    SurefireReportReader.read(projectPath, unit.testClassName());
+            if (classReport.isEmpty()) {
+                results.add(synthesizeClassLevelResult(unit, exitCode, logTail));
+                continue;
+            }
+            if (!unit.isMethodLevel()) {
+                results.addAll(classReport.get());
+                continue;
+            }
+            // A method-level TestUnit only wants the one matching <testcase>
+            // out of its class's full report, not every method in the class.
+            classReport.get().stream()
+                    .filter(result -> result.testUnitId().value().equals(unit.qualifiedName()))
+                    .findFirst()
+                    .ifPresentOrElse(results::add, () -> results.add(synthesizeClassLevelResult(unit, exitCode, logTail)));
+        }
+        return results;
+    }
+
+    /**
+     * Falls back to one class-level result derived purely from the
+     * container's exit code, exactly as this adapter always used to before
+     * it could read real Surefire reports — used only when a unit's report
+     * is entirely missing (e.g. a compile failure prevented Surefire from
+     * ever running it).
+     */
+    private static TestResult synthesizeClassLevelResult(TestUnit unit, int exitCode, String logTail) {
         if (exitCode == 0) {
-            List<TestResult> passed = batch.testUnits().stream()
-                    .map(unit -> TestResult.passed(unit.id(), Duration.ZERO))
-                    .toList();
-            return WorkerResult.completed(workerId, batch.id(), passed, List.of(), duration);
+            return TestResult.passed(unit.id(), Duration.ZERO);
         }
         FailureDetail failure = new FailureDetail(
                 "ContainerExitCode",
-                "worker container exited with non-zero status " + exitCode,
+                "worker container exited with non-zero status " + exitCode
+                        + " and no Surefire report was found for " + unit.testClassName(),
                 logTail);
-        List<TestResult> failed = batch.testUnits().stream()
-                .map(unit -> TestResult.failed(unit.id(), Duration.ZERO, failure))
-                .toList();
-        return WorkerResult.completed(workerId, batch.id(), failed, List.of(), duration);
+        return TestResult.failed(unit.id(), Duration.ZERO, failure);
     }
 
     /**
