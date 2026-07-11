@@ -50,6 +50,15 @@ public final class MavenTestDiscoveryAdapter implements TestDiscoveryPort {
             Pattern.compile("^.*TestCase\\.java$")
     );
 
+    /**
+     * Matches a {@code package} declaration at the start of a line. Known
+     * simplification: this is a lightweight text scan, not a real Java parser,
+     * so a commented-out {@code package ...;} statement sitting alone on its
+     * own line inside a block comment (no leading {@code *}) could false-match
+     * before the real declaration. Accepted for this pass; a future upgrade to
+     * AST/bytecode-based discovery (see class Javadoc) would remove this class
+     * of edge case entirely.
+     */
     private static final Pattern PACKAGE_DECLARATION = Pattern.compile("(?m)^\\s*package\\s+([\\w.]+)\\s*;");
 
     /**
@@ -61,9 +70,12 @@ public final class MavenTestDiscoveryAdapter implements TestDiscoveryPort {
      * @param projectMetadata the metadata previously collected by a
      *                        {@link org.setu.core.ports.out.ProjectAnalysisPort}
      * @return one class-level {@link TestUnit} per matching test source file,
-     * sorted by fully-qualified test class name for deterministic output; an
-     * empty list if no {@code src/test/java} directory exists anywhere in the
-     * project, or if none of the files found match the naming convention
+     * sorted by fully-qualified test class name for deterministic output, with
+     * duplicates removed (e.g. from overlapping or self-referencing module
+     * declarations that would otherwise cause the same directory to be
+     * scanned twice); an empty list if no {@code src/test/java} directory
+     * exists anywhere in the project, or if none of the files found match the
+     * naming convention
      * @throws TestDiscoveryException if a {@code src/test/java} directory
      *                                exists but cannot be read (e.g. an I/O
      *                                error while walking it or reading a
@@ -72,19 +84,16 @@ public final class MavenTestDiscoveryAdapter implements TestDiscoveryPort {
     @Override
     public List<TestUnit> discoverTests(ProjectMetadata projectMetadata) {
         Path projectRoot = projectMetadata.projectPath().normalize();
+
         List<Path> testRoots = new ArrayList<>();
         testRoots.add(projectRoot.resolve(TEST_SOURCE_ROOT));
-        for (String module : projectMetadata.modules()) {
-            testRoots.add(resolveModuleTestRoot(projectRoot, module));
-        }
+        projectMetadata.modules().forEach(module -> testRoots.add(resolveModuleTestRoot(projectRoot, module)));
 
-        List<TestUnit> discovered = new ArrayList<>();
-        for (Path testRoot : testRoots) {
-            discovered.addAll(scanTestRoot(testRoot));
-        }
-
-        discovered.sort(Comparator.comparing(TestUnit::testClassName));
-        return discovered;
+        return testRoots.stream()
+                .flatMap(testRoot -> scanTestRoot(testRoot).stream())
+                .distinct()
+                .sorted(Comparator.comparing(TestUnit::testClassName))
+                .toList();
     }
 
     /**

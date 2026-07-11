@@ -14,13 +14,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The sole owner of console output for the application, per CLAUDE.md's rule
@@ -49,12 +44,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * a given {@link WorkerId} — on either stream — is wrapped in the same ANSI
  * color for that worker's entire lifetime, so a busy multi-worker run reads
  * as clearly separated per-worker streams rather than one interleaved wall of
- * text. Colors are assigned the first time each worker id is seen, round-robin
- * from a fixed palette shuffled once per adapter instance (so which color a
- * given worker gets varies run to run, without ever handing two co-running
- * workers in the same run the same color unless there are more workers than
- * palette entries). The final {@link #onExecutionSummary} block is never
- * colored, since it is not attributed to any single worker.
+ * text. Assignment of a worker id to a color is delegated to
+ * {@link WorkerColorAssigner}; see that class for the assignment policy. The
+ * final {@link #onExecutionSummary} block is never colored, since it is not
+ * attributed to any single worker.
  */
 public final class ConsoleRenderingAdapter implements ReportingPort {
 
@@ -92,9 +85,7 @@ public final class ConsoleRenderingAdapter implements ReportingPort {
     private final PrintStream out;
     private final PrintStream err;
     private final boolean colorEnabled;
-    private final List<String> shuffledPalette;
-    private final Map<WorkerId, String> workerColors = new ConcurrentHashMap<>();
-    private final AtomicInteger nextPaletteIndex = new AtomicInteger();
+    private final WorkerColorAssigner colorAssigner;
 
     /**
      * Creates an adapter that writes to the real process streams, with color
@@ -132,9 +123,7 @@ public final class ConsoleRenderingAdapter implements ReportingPort {
         this.out = Objects.requireNonNull(out, "out must not be null");
         this.err = Objects.requireNonNull(err, "err must not be null");
         this.colorEnabled = colorEnabled;
-        List<String> shuffled = new ArrayList<>(WORKER_COLOR_PALETTE);
-        Collections.shuffle(shuffled);
-        this.shuffledPalette = List.copyOf(shuffled);
+        this.colorAssigner = new WorkerColorAssigner(WORKER_COLOR_PALETTE);
     }
 
     /**
@@ -259,21 +248,7 @@ public final class ConsoleRenderingAdapter implements ReportingPort {
      */
     private String line(Instant timestamp, WorkerId workerId, String message) {
         String content = "[" + TIMESTAMP_FORMAT.format(timestamp) + "] [" + workerId + "] " + message;
-        return colorEnabled ? colorFor(workerId) + content + COLOR_RESET : content;
-    }
-
-    /**
-     * Returns the ANSI color code assigned to {@code workerId}, assigning one
-     * the first time this worker is seen. Assignment is round-robin over
-     * {@link #shuffledPalette} via {@link #nextPaletteIndex}, wrapping around
-     * (reusing colors) once there are more distinct workers than palette
-     * entries. {@link Map#computeIfAbsent} guarantees the palette index is
-     * only ever consumed once per worker even under concurrent calls for the
-     * same new worker id.
-     */
-    private String colorFor(WorkerId workerId) {
-        return workerColors.computeIfAbsent(workerId,
-                id -> shuffledPalette.get(nextPaletteIndex.getAndIncrement() % shuffledPalette.size()));
+        return colorEnabled ? colorAssigner.colorFor(workerId) + content + COLOR_RESET : content;
     }
 
     /**

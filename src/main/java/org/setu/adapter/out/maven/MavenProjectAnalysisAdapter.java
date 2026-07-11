@@ -17,10 +17,11 @@ import javax.xml.parsers.ParserConfigurationException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * {@link ProjectAnalysisPort} adapter for Maven projects.
@@ -125,20 +126,18 @@ public final class MavenProjectAnalysisAdapter implements ProjectAnalysisPort {
         if (modulesElement == null) {
             return List.of();
         }
-        List<String> modules = new ArrayList<>();
-        for (Element moduleElement : childElements(modulesElement, "module")) {
-            String text = moduleElement.getTextContent();
-            if (text != null && !text.isBlank()) {
-                modules.add(text.trim());
-            }
-        }
-        return modules;
+        return childElements(modulesElement, "module").stream()
+                .map(Element::getTextContent)
+                .filter(text -> text != null && !text.isBlank())
+                .map(String::trim)
+                .toList();
     }
 
     /**
      * Reads a small set of cheaply-derived, genuinely useful POM facts:
-     * {@code groupId}, {@code artifactId}, and {@code version}, whichever of
-     * these are present as direct children of the POM's root element.
+     * {@code groupId}, {@code artifactId}, {@code version}, and
+     * {@code packaging}, whichever of these are present as direct children of
+     * the POM's root element.
      *
      * <p>{@code groupId}/{@code version} are intentionally not resolved from a
      * parent POM's {@code <parent>} block — following that inheritance chain
@@ -149,10 +148,9 @@ public final class MavenProjectAnalysisAdapter implements ProjectAnalysisPort {
      */
     private Map<String, String> readAttributes(Element root) {
         Map<String, String> attributes = new LinkedHashMap<>();
-        putIfPresent(attributes, "groupId", firstChildElement(root, "groupId"));
-        putIfPresent(attributes, "artifactId", firstChildElement(root, "artifactId"));
-        putIfPresent(attributes, "version", firstChildElement(root, "version"));
-        putIfPresent(attributes, "packaging", firstChildElement(root, "packaging"));
+        for (String tag : List.of("groupId", "artifactId", "version", "packaging")) {
+            putIfPresent(attributes, tag, firstChildElement(root, tag));
+        }
         return attributes;
     }
 
@@ -167,18 +165,27 @@ public final class MavenProjectAnalysisAdapter implements ProjectAnalysisPort {
     }
 
     /**
+     * Shared traversal backing both {@link #firstChildElement} and
+     * {@link #childElements}.
+     *
+     * @return every direct child element of {@code parent} named
+     * {@code tagName}, in document order — unlike {@link Element#getElementsByTagName},
+     * this does not descend into nested elements of the same name
+     */
+    private static Stream<Element> childElementStream(Element parent, String tagName) {
+        NodeList children = parent.getChildNodes();
+        return IntStream.range(0, children.getLength())
+                .mapToObj(children::item)
+                .filter(child -> child.getNodeType() == Node.ELEMENT_NODE && tagName.equals(child.getNodeName()))
+                .map(Element.class::cast);
+    }
+
+    /**
      * @return the first direct child element of {@code parent} named
      * {@code tagName}, or {@code null} if none exists
      */
     private static Element firstChildElement(Element parent, String tagName) {
-        NodeList children = parent.getChildNodes();
-        for (int i = 0; i < children.getLength(); i++) {
-            Node child = children.item(i);
-            if (child.getNodeType() == Node.ELEMENT_NODE && tagName.equals(child.getNodeName())) {
-                return (Element) child;
-            }
-        }
-        return null;
+        return childElementStream(parent, tagName).findFirst().orElse(null);
     }
 
     /**
@@ -187,14 +194,6 @@ public final class MavenProjectAnalysisAdapter implements ProjectAnalysisPort {
      * this does not descend into nested elements of the same name
      */
     private static List<Element> childElements(Element parent, String tagName) {
-        List<Element> matches = new ArrayList<>();
-        NodeList children = parent.getChildNodes();
-        for (int i = 0; i < children.getLength(); i++) {
-            Node child = children.item(i);
-            if (child.getNodeType() == Node.ELEMENT_NODE && tagName.equals(child.getNodeName())) {
-                matches.add((Element) child);
-            }
-        }
-        return matches;
+        return childElementStream(parent, tagName).toList();
     }
 }
