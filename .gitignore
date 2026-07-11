@@ -4,6 +4,9 @@ target/
 !**/src/test/**/target/
 .kotlin
 
+# maven-shade-plugin build artifact
+dependency-reduced-pom.xml
+
 # Claude Code — personal settings contain local machine paths
 .claude/settings.json
 .claude/settings.local.json
