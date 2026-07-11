@@ -11,10 +11,13 @@ import com.github.dockerjava.api.command.StopContainerCmd;
 import com.github.dockerjava.api.command.WaitContainerCmd;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
 import com.github.dockerjava.api.exception.NotFoundException;
+import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.Frame;
+import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.StreamType;
 import com.github.dockerjava.api.model.WaitResponse;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.setu.core.domain.BatchId;
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.TestOutcome;
@@ -27,6 +30,7 @@ import org.setu.core.ports.out.WorkerPort;
 
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -58,6 +62,7 @@ import static org.mockito.Mockito.when;
 class DockerWorkerAdapterTest {
 
     private static final String CONTAINER_ID = "container-123";
+    private static final Path PROJECT_PATH = Path.of("some", "project").toAbsolutePath().normalize();
 
     @Test
     void successfulRunEmitsStartedLogOutputThenFinishedWithEveryTestPassed() throws Exception {
@@ -73,7 +78,7 @@ class DockerWorkerAdapterTest {
         DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
         List<WorkerEvent> events = new CopyOnWriteArrayList<>();
 
-        WorkerPort.WorkerHandle handle = adapter.submit(batch, events::add);
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, events::add);
         WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
 
         assertTrue(result.isSuccessful());
@@ -91,6 +96,16 @@ class DockerWorkerAdapterTest {
         assertEquals(result, ((WorkerEvent.Finished) last).result());
 
         verify(createCmd).withCmd(List.of("org.example.ATest"));
+        verify(createCmd).withWorkingDir(DockerWorkerAdapter.CONTAINER_PROJECT_DIR);
+        ArgumentCaptor<HostConfig> hostConfigCaptor = ArgumentCaptor.forClass(HostConfig.class);
+        verify(createCmd).withHostConfig(hostConfigCaptor.capture());
+        List<Bind> binds = List.of(hostConfigCaptor.getValue().getBinds());
+        assertTrue(binds.stream().anyMatch(bind ->
+                bind.getPath().equals(PROJECT_PATH.toString())
+                        && bind.getVolume().getPath().equals(DockerWorkerAdapter.CONTAINER_PROJECT_DIR)));
+        assertTrue(binds.stream().anyMatch(bind ->
+                bind.getPath().equals(DockerWorkerAdapter.DEFAULT_MAVEN_REPOSITORY_DIR.toString())
+                        && bind.getVolume().getPath().equals(DockerWorkerAdapter.CONTAINER_M2_DIR)));
     }
 
     @Test
@@ -107,7 +122,7 @@ class DockerWorkerAdapterTest {
         stubRemoveContainer(dockerClient, CONTAINER_ID);
 
         DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
-        WorkerPort.WorkerHandle handle = adapter.submit(batch, event -> { });
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
         WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
 
         assertFalse(result.isCrashed(), "a non-zero exit is a test failure, not a worker crash");
@@ -128,7 +143,7 @@ class DockerWorkerAdapterTest {
         when(createCmd.exec()).thenThrow(new NotFoundException("no such image: build-runner/worker:test"));
 
         DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
-        WorkerPort.WorkerHandle handle = adapter.submit(batch, event -> { });
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
 
         // Must complete with a value, never exceptionally.
         WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
@@ -169,7 +184,7 @@ class DockerWorkerAdapterTest {
         }).when(waitCmd).exec(any());
 
         DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test");
-        WorkerPort.WorkerHandle handle = adapter.submit(batch, event -> { });
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
 
         // Called immediately: may race ahead of container creation, which is
         // exactly the race DockerContainerWorkerHandle must handle safely.
@@ -211,7 +226,7 @@ class DockerWorkerAdapterTest {
         // A real, multi-threaded executor: submit() must return on the
         // calling thread before the background container work finishes.
         DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient);
-        WorkerPort.WorkerHandle handle = adapter.submit(batch, event -> { });
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
 
         assertFalse(handle.result().isDone(), "submit() must not block until the worker finishes");
 

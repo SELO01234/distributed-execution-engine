@@ -8,6 +8,7 @@ import org.setu.core.ports.out.WorkerPort;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -62,19 +63,25 @@ public final class WorkerManager {
      * This guarantees no worker is ever started and then left with no handle
      * to await or terminate it.
      *
-     * @param batches   the batches to run, one worker per batch
-     * @param failFast  whether the first worker failure should stop the rest
-     *                  of the run early
-     * @param listener  forwards every worker event live (e.g. to a
-     *                  reporting port) as it is emitted by any worker
+     * @param batches     the batches to run, one worker per batch
+     * @param projectPath the root directory of the project under test,
+     *                    forwarded unchanged to every {@link WorkerPort#submit}
+     *                    call so each worker can access the project's source
+     *                    (see that method's Javadoc)
+     * @param failFast    whether the first worker failure should stop the rest
+     *                    of the run early
+     * @param listener    forwards every worker event live (e.g. to a
+     *                    reporting port) as it is emitted by any worker
      * @return one result per batch, in the same order as {@code batches}
      */
     public List<WorkerResult> runBatches(
             List<ExecutionBatch> batches,
+            Path projectPath,
             boolean failFast,
             WorkerPort.WorkerEventListener listener
     ) {
         Objects.requireNonNull(batches, "batches must not be null");
+        Objects.requireNonNull(projectPath, "projectPath must not be null");
         Objects.requireNonNull(listener, "listener must not be null");
 
         WorkerResult[] results = new WorkerResult[batches.size()];
@@ -90,7 +97,7 @@ public final class WorkerManager {
                 continue;
             }
             try {
-                WorkerPort.WorkerHandle handle = workerPort.submit(batch, listener);
+                WorkerPort.WorkerHandle handle = workerPort.submit(batch, projectPath, listener);
                 startedHandles.add(handle);
                 resultIndexByHandle.put(handle, i);
             } catch (RuntimeException submissionFailure) {

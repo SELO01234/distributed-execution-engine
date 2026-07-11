@@ -11,6 +11,7 @@ import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.ports.out.WorkerPort;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -34,10 +35,10 @@ class WorkerManagerTest {
         WorkerResult resultB = failed(batchB, "worker-b");
         Map<BatchId, WorkerResult> canned = Map.of(batchA.id(), resultA, batchB.id(), resultB);
 
-        WorkerPort port = (batch, listener) -> immediateHandle(canned.get(batch.id()));
+        WorkerPort port = (batch, projectPath, listener) -> immediateHandle(canned.get(batch.id()));
 
         List<WorkerResult> results = new WorkerManager(port)
-                .runBatches(List.of(batchA, batchB), false, event -> { });
+                .runBatches(List.of(batchA, batchB), Path.of("."), false, event -> { });
 
         assertEquals(2, results.size());
         assertTrue(results.contains(resultA));
@@ -53,7 +54,7 @@ class WorkerManagerTest {
         AtomicInteger terminateCalls = new AtomicInteger();
         WorkerId survivorId = new WorkerId("worker-survivor");
 
-        WorkerPort port = (batch, listener) -> {
+        WorkerPort port = (batch, projectPath, listener) -> {
             if (batch.id().equals(survivingBatch.id())) {
                 // Never completes on its own; only completes once terminate() is invoked,
                 // simulating a worker that is genuinely still running its batch.
@@ -72,7 +73,7 @@ class WorkerManagerTest {
         };
 
         List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
-                new WorkerManager(port).runBatches(List.of(survivingBatch, failingBatch), true, event -> { }));
+                new WorkerManager(port).runBatches(List.of(survivingBatch, failingBatch), Path.of("."), true, event -> { }));
 
         assertEquals(2, results.size());
         assertEquals(1, terminateCalls.get());
@@ -86,14 +87,14 @@ class WorkerManagerTest {
         ExecutionBatch batchB = singleUnitBatch("batch-b", "org.example.BTest");
         WorkerResult resultA = passed(batchA, "worker-a");
 
-        WorkerPort port = (batch, listener) -> {
+        WorkerPort port = (batch, projectPath, listener) -> {
             if (batch.id().equals(batchB.id())) {
                 throw new IllegalStateException("docker daemon unreachable");
             }
             return immediateHandle(resultA);
         };
 
-        List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batchA, batchB), false, event -> { });
+        List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batchA, batchB), Path.of("."), false, event -> { });
 
         assertEquals(2, results.size());
         assertEquals(resultA, results.get(0));
@@ -112,7 +113,7 @@ class WorkerManagerTest {
         AtomicInteger firstTerminateCalls = new AtomicInteger();
         WorkerId firstWorkerId = new WorkerId("worker-first");
 
-        WorkerPort port = (batch, listener) -> {
+        WorkerPort port = (batch, projectPath, listener) -> {
             if (batch.id().equals(firstBatch.id())) {
                 return handleBackedBy(firstWorkerId, batch.id(), firstFuture, () -> {
                     firstTerminateCalls.incrementAndGet();
@@ -127,7 +128,7 @@ class WorkerManagerTest {
         };
 
         List<WorkerResult> results = new WorkerManager(port)
-                .runBatches(List.of(firstBatch, failingSubmitBatch, neverAttemptedBatch), true, event -> { });
+                .runBatches(List.of(firstBatch, failingSubmitBatch, neverAttemptedBatch), Path.of("."), true, event -> { });
 
         assertEquals(3, results.size());
         assertEquals(1, firstTerminateCalls.get());
@@ -152,7 +153,7 @@ class WorkerManagerTest {
         // as opposed to one failure merely cascading into another's termination.
         CyclicBarrier bothFailingWorkersReady = new CyclicBarrier(2);
 
-        WorkerPort port = (batch, listener) -> {
+        WorkerPort port = (batch, projectPath, listener) -> {
             if (batch.id().equals(survivingBatch.id())) {
                 // Never completes on its own; only completes once terminate() is invoked,
                 // simulating a worker that is genuinely still running its batch.
@@ -174,7 +175,7 @@ class WorkerManagerTest {
 
         List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
                 new WorkerManager(port).runBatches(
-                        List.of(survivingBatch, failingBatchOne, failingBatchTwo), true, event -> { }));
+                        List.of(survivingBatch, failingBatchOne, failingBatchTwo), Path.of("."), true, event -> { }));
 
         assertEquals(3, results.size());
         assertEquals(1, survivorTerminateCalls.get());
@@ -197,9 +198,9 @@ class WorkerManagerTest {
         ExecutionBatch batch = singleUnitBatch("batch-x", "org.example.XTest");
         CompletableFuture<WorkerResult> future = new CompletableFuture<>();
         future.completeExceptionally(new IllegalStateException("adapter exploded"));
-        WorkerPort port = (b, listener) -> handleBackedBy(new WorkerId("worker-x"), b.id(), future, () -> { });
+        WorkerPort port = (b, projectPath, listener) -> handleBackedBy(new WorkerId("worker-x"), b.id(), future, () -> { });
 
-        List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batch), false, event -> { });
+        List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batch), Path.of("."), false, event -> { });
 
         assertEquals(1, results.size());
         assertTrue(results.get(0).isCrashed());

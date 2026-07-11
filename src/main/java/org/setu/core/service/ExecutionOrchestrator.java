@@ -72,7 +72,8 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
         }
 
         List<ExecutionBatch> batches = schedulingEngine.createBatches(testUnits, request.maxParallelWorkers());
-        List<WorkerResult> workerResults = workerManager.runBatches(batches, request.failFast(), reportingPort::onWorkerEvent);
+        List<WorkerResult> workerResults = workerManager.runBatches(
+                batches, request.projectPath(), request.failFast(), reportingPort::onWorkerEvent);
 
         return finish(workerResults, startedAt);
     }

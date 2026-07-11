@@ -6,6 +6,7 @@ import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.event.WorkerEvent;
 
+import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -38,16 +39,26 @@ public interface WorkerPort {
      * the worker and returns immediately with a handle representing the
      * in-flight execution.
      *
-     * @param batch    the batch of test units to execute
-     * @param listener invoked for every {@link WorkerEvent} the worker emits,
-     *                 for as long as the worker runs; implementations must
-     *                 call it from a single logical stream of events per
-     *                 worker (events for one worker are not delivered
-     *                 concurrently with each other) and must never let a
-     *                 listener exception abort the worker
+     * @param batch       the batch of test units to execute
+     * @param projectPath the root directory of the project under test, as
+     *                    validated and resolved by the calling input adapter.
+     *                    Test discovery only identifies <em>which</em> tests
+     *                    to run; a worker still needs the project's actual
+     *                    source to run them against, so this is handed to
+     *                    every worker alongside its batch. An implementation
+     *                    that runs workers on the same host (e.g. inside a
+     *                    Docker container) is expected to make this
+     *                    directory available to the worker (e.g. via a bind
+     *                    mount); how it does so is an adapter concern.
+     * @param listener    invoked for every {@link WorkerEvent} the worker
+     *                    emits, for as long as the worker runs; implementations
+     *                    must call it from a single logical stream of events
+     *                    per worker (events for one worker are not delivered
+     *                    concurrently with each other) and must never let a
+     *                    listener exception abort the worker
      * @return a handle to the started worker
      */
-    WorkerHandle submit(ExecutionBatch batch, WorkerEventListener listener);
+    WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerEventListener listener);
 
     /**
      * Receives {@link WorkerEvent}s pushed live by a worker as it executes

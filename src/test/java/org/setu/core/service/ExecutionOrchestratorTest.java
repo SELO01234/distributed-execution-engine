@@ -33,7 +33,7 @@ class ExecutionOrchestratorTest {
     @Test
     void shortCircuitsWithAnEmptySuccessfulSummaryWhenNoTestsAreDiscovered() {
         List<ExecutionBatch> submittedBatches = new ArrayList<>();
-        WorkerPort workerPort = (batch, listener) -> {
+        WorkerPort workerPort = (batch, projectPath, listener) -> {
             submittedBatches.add(batch);
             throw new AssertionError("no batch should ever be submitted when there are no tests");
         };
@@ -62,7 +62,7 @@ class ExecutionOrchestratorTest {
         TestUnit unitB = TestUnit.ofClass(new TestUnitId("org.example.BTest"), "org.example.BTest");
 
         RecordingReportingPort reportingPort = new RecordingReportingPort();
-        WorkerPort workerPort = (batch, listener) -> {
+        WorkerPort workerPort = (batch, projectPath, listener) -> {
             WorkerId workerId = new WorkerId("worker-" + batch.id().value());
             listener.onEvent(new WorkerEvent.Started(workerId, Instant.now(), batch.id()));
             List<TestResult> testResults = batch.testUnits().stream()

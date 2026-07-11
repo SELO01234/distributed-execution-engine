@@ -3,7 +3,10 @@ package org.setu.adapter.out.docker;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
+import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.Frame;
+import com.github.dockerjava.api.model.HostConfig;
+import com.github.dockerjava.api.model.Volume;
 import com.github.dockerjava.core.DefaultDockerClientConfig;
 import com.github.dockerjava.core.DockerClientImpl;
 import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
@@ -19,6 +22,7 @@ import org.setu.core.ports.out.WorkerPort;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -69,6 +73,18 @@ import java.util.stream.Collectors;
  * if it is not, container creation fails and is reported as a worker crash
  * rather than this adapter transparently pulling it first.
  *
+ * <p><b>Project source access.</b> Every container is created with two bind
+ * mounts from the host: {@code projectPath} (as given to {@link #submit}) at
+ * {@value #CONTAINER_PROJECT_DIR}, set as the container's working directory,
+ * and {@link #DEFAULT_MAVEN_REPOSITORY_DIR} at {@value #CONTAINER_M2_DIR}, so
+ * a warm local Maven cache is reused across runs instead of every container
+ * re-downloading its dependencies. The image named by {@link #workerImage}
+ * is expected to run whatever it is given on its command line (the batch's
+ * {@link TestUnit#qualifiedName()} tokens, see {@link #buildCommand}) against
+ * the project mounted at {@value #CONTAINER_PROJECT_DIR}; this adapter itself
+ * never inspects the project's build tool or invokes it directly, only the
+ * worker image does.
+ *
  * <p>Per-test {@link TestResult#duration()} is reported as {@link Duration#ZERO}
  * in both branches above: without report parsing, only the whole container's
  * run time is known ({@link WorkerResult#duration()}), not any individual
@@ -87,6 +103,20 @@ public final class DockerWorkerAdapter implements WorkerPort {
 
     /** Default worker image used when no image is supplied explicitly. */
     public static final String DEFAULT_WORKER_IMAGE = "build-runner/worker:latest";
+
+    /**
+     * Host directory bind-mounted into every container at {@value #CONTAINER_M2_DIR},
+     * so containers share the invoking user's local Maven repository cache
+     * instead of each starting cold. Matches the conventional {@code ~/.m2}
+     * location Maven itself uses on the host.
+     */
+    public static final Path DEFAULT_MAVEN_REPOSITORY_DIR = Path.of(System.getProperty("user.home"), ".m2");
+
+    /** Path inside the container that {@code projectPath} is bind-mounted to, and the container's working directory. */
+    static final String CONTAINER_PROJECT_DIR = "/workspace/project";
+
+    /** Path inside the container that {@link #DEFAULT_MAVEN_REPOSITORY_DIR} is bind-mounted to. */
+    static final String CONTAINER_M2_DIR = "/root/.m2";
 
     private static final String WORKER_ID_PREFIX = "docker-worker-";
     private static final String CONTAINER_NAME_PREFIX = "build-runner-";
@@ -160,8 +190,9 @@ public final class DockerWorkerAdapter implements WorkerPort {
     }
 
     @Override
-    public WorkerHandle submit(ExecutionBatch batch, WorkerEventListener listener) {
+    public WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerEventListener listener) {
         Objects.requireNonNull(batch, "batch must not be null");
+        Objects.requireNonNull(projectPath, "projectPath must not be null");
         Objects.requireNonNull(listener, "listener must not be null");
 
         WorkerId workerId = new WorkerId(WORKER_ID_PREFIX + workerSequence.incrementAndGet());
@@ -169,7 +200,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
         Instant submittedAt = Instant.now();
 
         CompletableFuture
-                .supplyAsync(() -> runWorker(workerId, batch, listener, handle), executor)
+                .supplyAsync(() -> runWorker(workerId, batch, projectPath, listener, handle), executor)
                 .whenComplete((result, error) -> completeHandle(handle, workerId, batch, listener, submittedAt, result, error));
 
         return handle;
@@ -183,7 +214,8 @@ public final class DockerWorkerAdapter implements WorkerPort {
      * {@link WorkerResult#crashed}. Executes entirely on {@link #executor}.
      */
     private WorkerResult runWorker(
-            WorkerId workerId, ExecutionBatch batch, WorkerEventListener listener, DockerContainerWorkerHandle handle
+            WorkerId workerId, ExecutionBatch batch, Path projectPath, WorkerEventListener listener,
+            DockerContainerWorkerHandle handle
     ) {
         Instant startedAt = Instant.now();
         String containerId = null;
@@ -191,7 +223,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
         DockerWorkerLogCallback logCallback = null;
         WorkerResult result;
         try {
-            containerId = createContainer(workerId, batch);
+            containerId = createContainer(workerId, batch, projectPath);
             handle.containerCreated(containerId);
 
             dockerClient.startContainerCmd(containerId).exec();
@@ -253,10 +285,22 @@ public final class DockerWorkerAdapter implements WorkerPort {
         safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), crashed));
     }
 
-    private String createContainer(WorkerId workerId, ExecutionBatch batch) {
+    /**
+     * Creates (but does not start) the container backing {@code workerId},
+     * bind-mounting {@code projectPath} and the local Maven repository cache
+     * so the worker image's entrypoint has both the project's source and a
+     * warm dependency cache to run against — see this class's Javadoc on
+     * "Project source access".
+     */
+    private String createContainer(WorkerId workerId, ExecutionBatch batch, Path projectPath) {
+        HostConfig hostConfig = HostConfig.newHostConfig().withBinds(
+                new Bind(projectPath.toAbsolutePath().normalize().toString(), new Volume(CONTAINER_PROJECT_DIR)),
+                new Bind(DEFAULT_MAVEN_REPOSITORY_DIR.toString(), new Volume(CONTAINER_M2_DIR)));
         CreateContainerResponse response = dockerClient.createContainerCmd(workerImage)
                 .withName(CONTAINER_NAME_PREFIX + workerId.value())
                 .withCmd(buildCommand(batch))
+                .withWorkingDir(CONTAINER_PROJECT_DIR)
+                .withHostConfig(hostConfig)
                 .exec();
         return response.getId();
     }
