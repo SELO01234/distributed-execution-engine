@@ -14,7 +14,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The sole owner of console output for the application, per CLAUDE.md's rule
@@ -38,11 +44,44 @@ import java.util.Objects;
  * an internal lock, so that no two threads can ever interleave partial lines
  * or corrupt each other's output. The same lock guards {@link #onExecutionSummary}
  * so the final summary can never be interleaved with a straggling event line.
+ *
+ * <p><b>Per-worker color.</b> When color is enabled, every line attributed to
+ * a given {@link WorkerId} — on either stream — is wrapped in the same ANSI
+ * color for that worker's entire lifetime, so a busy multi-worker run reads
+ * as clearly separated per-worker streams rather than one interleaved wall of
+ * text. Colors are assigned the first time each worker id is seen, round-robin
+ * from a fixed palette shuffled once per adapter instance (so which color a
+ * given worker gets varies run to run, without ever handing two co-running
+ * workers in the same run the same color unless there are more workers than
+ * palette entries). The final {@link #onExecutionSummary} block is never
+ * colored, since it is not attributed to any single worker.
  */
 public final class ConsoleRenderingAdapter implements ReportingPort {
 
     private static final DateTimeFormatter TIMESTAMP_FORMAT =
             DateTimeFormatter.ofPattern("HH:mm:ss.SSS").withZone(ZoneId.systemDefault());
+
+    /**
+     * ANSI foreground colors used to distinguish workers. Deliberately
+     * excludes red: individual test outcomes already use the literal words
+     * "PASSED"/"FAILED" to signal success/failure, and coloring an otherwise
+     * unremarkable worker's lines red would visually suggest a failure that
+     * may not exist.
+     */
+    private static final List<String> WORKER_COLOR_PALETTE = List.of(
+            "[35m", // magenta (purple)
+            "[34m", // blue
+            "[32m", // green
+            "[33m", // yellow
+            "[36m", // cyan
+            "[95m", // bright magenta
+            "[94m", // bright blue
+            "[92m", // bright green
+            "[93m", // bright yellow
+            "[96m"  // bright cyan
+    );
+
+    private static final String COLOR_RESET = "[0m";
 
     /**
      * Guards every write to {@link #out} and {@link #err} so that lines
@@ -52,24 +91,50 @@ public final class ConsoleRenderingAdapter implements ReportingPort {
 
     private final PrintStream out;
     private final PrintStream err;
+    private final boolean colorEnabled;
+    private final List<String> shuffledPalette;
+    private final Map<WorkerId, String> workerColors = new ConcurrentHashMap<>();
+    private final AtomicInteger nextPaletteIndex = new AtomicInteger();
 
     /**
-     * Creates an adapter that writes to the real process streams.
+     * Creates an adapter that writes to the real process streams, with color
+     * enabled unless the user has opted out per the
+     * <a href="https://no-color.org/">NO_COLOR</a> convention (the
+     * {@code NO_COLOR} environment variable is set, to any value).
      */
     public ConsoleRenderingAdapter() {
-        this(System.out, System.err);
+        this(System.out, System.err, System.getenv("NO_COLOR") == null);
     }
 
     /**
-     * Creates an adapter that writes to the given streams, allowing tests to
-     * inject an in-memory stream instead of capturing real stdout/stderr.
+     * Creates an adapter that writes to the given streams with color
+     * disabled, allowing tests to inject an in-memory stream and assert on
+     * plain rendered content instead of capturing real stdout/stderr.
      *
      * @param out stream for informational progress/result output
      * @param err stream for worker-level failure output
      */
     public ConsoleRenderingAdapter(PrintStream out, PrintStream err) {
+        this(out, err, false);
+    }
+
+    /**
+     * Creates an adapter with full control over color output.
+     *
+     * @param out          stream for informational progress/result output
+     * @param err          stream for worker-level failure output
+     * @param colorEnabled whether to wrap each worker's lines in that
+     *                     worker's assigned ANSI color; {@code false} renders
+     *                     plain text exactly as before per-worker coloring
+     *                     existed
+     */
+    public ConsoleRenderingAdapter(PrintStream out, PrintStream err, boolean colorEnabled) {
         this.out = Objects.requireNonNull(out, "out must not be null");
         this.err = Objects.requireNonNull(err, "err must not be null");
+        this.colorEnabled = colorEnabled;
+        List<String> shuffled = new ArrayList<>(WORKER_COLOR_PALETTE);
+        Collections.shuffle(shuffled);
+        this.shuffledPalette = List.copyOf(shuffled);
     }
 
     /**
@@ -123,7 +188,7 @@ public final class ConsoleRenderingAdapter implements ReportingPort {
      * presentation, exhaustively over the sealed interface so a future
      * variant fails to compile here until handled.
      */
-    private static String render(WorkerEvent event) {
+    private String render(WorkerEvent event) {
         return switch (event) {
             case WorkerEvent.Started started ->
                     line(started.timestamp(), started.workerId(), "Started batch " + started.batchId());
@@ -189,10 +254,26 @@ public final class ConsoleRenderingAdapter implements ReportingPort {
     /**
      * Prefixes a message with its timestamp and worker id, per the project's
      * logging philosophy that every log line be both timestamped and
-     * attributed to a worker.
+     * attributed to a worker, then wraps the whole line in that worker's
+     * assigned color if {@link #colorEnabled}.
      */
-    private static String line(Instant timestamp, WorkerId workerId, String message) {
-        return "[" + TIMESTAMP_FORMAT.format(timestamp) + "] [" + workerId + "] " + message;
+    private String line(Instant timestamp, WorkerId workerId, String message) {
+        String content = "[" + TIMESTAMP_FORMAT.format(timestamp) + "] [" + workerId + "] " + message;
+        return colorEnabled ? colorFor(workerId) + content + COLOR_RESET : content;
+    }
+
+    /**
+     * Returns the ANSI color code assigned to {@code workerId}, assigning one
+     * the first time this worker is seen. Assignment is round-robin over
+     * {@link #shuffledPalette} via {@link #nextPaletteIndex}, wrapping around
+     * (reusing colors) once there are more distinct workers than palette
+     * entries. {@link Map#computeIfAbsent} guarantees the palette index is
+     * only ever consumed once per worker even under concurrent calls for the
+     * same new worker id.
+     */
+    private String colorFor(WorkerId workerId) {
+        return workerColors.computeIfAbsent(workerId,
+                id -> shuffledPalette.get(nextPaletteIndex.getAndIncrement() % shuffledPalette.size()));
     }
 
     /**

@@ -47,6 +47,66 @@ class ConsoleRenderingAdapterTest {
     }
 
     @Test
+    void twoArgConstructorNeverEmitsAnsiCodesRegardlessOfNoColorEnvVar() {
+        Capture capture = Capture.create();
+        ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err);
+
+        adapter.onWorkerEvent(new WorkerEvent.Started(new WorkerId("worker-1"), Instant.now(), new BatchId("batch-1")));
+
+        assertFalse(capture.singleOutLine().contains("["), "the plain 2-arg constructor must never emit color");
+    }
+
+    @Test
+    void colorEnabledWrapsEachLineInThatWorkersColorAndResetsAfterIt() {
+        Capture capture = Capture.create();
+        ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err, true);
+
+        adapter.onWorkerEvent(new WorkerEvent.Started(new WorkerId("worker-1"), Instant.now(), new BatchId("batch-1")));
+
+        String line = capture.singleOutLine();
+        assertTrue(line.startsWith("["), "colored line must start with an ANSI escape: " + line);
+        assertTrue(line.endsWith("[0m"), "colored line must end with a reset: " + line);
+        String stripped = line.replaceAll("\\[[0-9;]*m", "");
+        assertMatchesLineFormat(stripped, "worker-1", "Started batch batch-1");
+    }
+
+    @Test
+    void sameWorkerGetsTheSameColorAcrossMultipleLinesButDifferentWorkersGetDifferentColors() {
+        Capture capture = Capture.create();
+        ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err, true);
+
+        adapter.onWorkerEvent(new WorkerEvent.Started(new WorkerId("worker-1"), Instant.now(), new BatchId("batch-1")));
+        adapter.onWorkerEvent(new WorkerEvent.Started(new WorkerId("worker-2"), Instant.now(), new BatchId("batch-2")));
+        adapter.onWorkerEvent(new WorkerEvent.LogOutput(new WorkerId("worker-1"), Instant.now(), "still going"));
+
+        List<String> lines = capture.outLines();
+        assertEquals(3, lines.size());
+        String worker1ColorFirst = ansiPrefix(lines.get(0));
+        String worker2Color = ansiPrefix(lines.get(1));
+        String worker1ColorSecond = ansiPrefix(lines.get(2));
+
+        assertEquals(worker1ColorFirst, worker1ColorSecond, "the same worker must keep the same color across lines");
+        assertFalse(worker1ColorFirst.equals(worker2Color), "two different workers must not share a color");
+    }
+
+    @Test
+    void executionSummaryIsNeverColoredEvenWhenColorIsEnabled() {
+        Capture capture = Capture.create();
+        ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err, true);
+        Instant start = Instant.parse("2026-01-01T00:00:00Z");
+        ExecutionSummary summary = new ExecutionSummary(List.of(), start, start.plusSeconds(1));
+
+        adapter.onExecutionSummary(summary);
+
+        assertFalse(capture.outText().contains("["), "the execution summary block must never be colored");
+    }
+
+    private static String ansiPrefix(String line) {
+        assertTrue(line.startsWith("["), "expected line to start with an ANSI escape: " + line);
+        return line.substring(0, line.indexOf('m') + 1);
+    }
+
+    @Test
     void rendersProgressEvent() {
         Capture capture = Capture.create();
         ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err);
