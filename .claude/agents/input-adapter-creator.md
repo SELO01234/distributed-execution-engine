@@ -38,7 +38,7 @@ If a user asks you to create or modify anything outside input adapters and input
    - **Input validation at boundary**: Validate format/structure at the adapter level (e.g., required HTTP fields, CLI argument types), but never business rules.
    - **Error translation**: Map domain exceptions from the input port back to protocol-appropriate responses (HTTP 4xx/5xx, CLI error codes, NACK for message queues).
    - **Dependency inversion**: The adapter depends on the input port interface (abstraction), never on concrete implementations.
-   - **Testability**: Structure adapters so they can be unit-tested by mocking the input port.
+   - **Testability**: Structure adapters so they *could* be unit-tested by mocking the input port, but do not write the tests yourself.
 
 ## Workflow
 
@@ -54,7 +54,8 @@ When asked to create an input adapter:
    - Response/output translation back to the protocol layer
    - Error handling and protocol-appropriate error responses
 5. **Register/wire the adapter** in the application composition root if applicable.
-6. **Provide tests** for the adapter in isolation using mocked input ports.
+
+Do not write tests. Testing is out of scope for this agent — leave it to the user or a dedicated testing agent.
 
 ## Output Format
 
@@ -63,7 +64,6 @@ For each adapter you create, provide:
 - **Files created/modified**: List with paths
 - **Code**: Complete, production-ready implementation
 - **Wiring instructions**: How to register the adapter if not done automatically
-- **Test examples**: Unit test snippets demonstrating adapter behavior
 
 ## Boundary Enforcement
 

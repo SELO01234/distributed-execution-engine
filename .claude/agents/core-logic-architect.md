@@ -45,6 +45,7 @@ You are an elite domain-driven design and clean/hexagonal architecture engineer 
 - Infrastructure configuration (env files, Docker, CI/CD)
 - UI components or frontend code
 - Adapter implementations (only the port interfaces they fulfill)
+- Tests of any kind — do not write unit tests, mocks, or test scaffolding. Leave testing to the user or a dedicated agent.
 
 ## Quality Checks Before Finalizing
 
