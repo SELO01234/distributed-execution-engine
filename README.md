@@ -1,0 +1,113 @@
+# Build Runner
+
+Distributed test execution engine for accelerating software builds.
+
+## What it is
+
+Build Runner speeds up test suites by discovering a project's tests, splitting them into batches, and running each batch in parallel inside its own isolated Docker container — the way a CI matrix parallelizes stages, but applied to a single project's test suite, on a single machine.
+
+It is intentionally **CI-platform agnostic**: it's a plain command-line tool that any build pipeline can invoke, not a CI service of its own.
+
+```bash
+build-runner --runner=maven --path=/workspace/project --max-workers=4
+```
+
+Given a project, it:
+
+1. Detects the build tool and validates the project structure (currently Maven).
+2. Discovers test classes.
+3. Splits them evenly across up to `--max-workers` batches.
+4. Runs each batch in its own Docker container, streaming live, color-coded, per-worker logs as it goes.
+5. Reads each container's real Surefire test reports — not just its exit code — to recover an accurate, per-test pass/fail/skip breakdown, so one failing class doesn't get mistaken for every class in its batch having failed.
+6. Aggregates every worker's results into a single summary and exit code.
+
+## Usage
+
+### Prerequisites
+
+- Java 21+
+- Docker Desktop (or another reachable Docker daemon), running. Build Runner builds its own worker image automatically the first time it's needed — there's no manual `docker build` step.
+
+### Build
+
+```bash
+mvn package
+```
+
+Produces a single, standalone executable jar at `target/build-runner-1.0.0-SNAPSHOT.jar` with every dependency bundled in.
+
+### Run
+
+```bash
+java -jar target/build-runner-1.0.0-SNAPSHOT.jar --runner=maven --path=/path/to/your/project --max-workers=4
+```
+
+### Options
+
+| Option | Required | Default | Description |
+|---|---|---|---|
+| `--path=<path>` | yes | — | Root directory of the project to run against; must exist and be a directory. |
+| `--runner=<runner>` | yes | — | Build tool to run tests with. Currently supported: `maven`. |
+| `--max-workers=<n>` | no | `4` | Maximum number of workers to run in parallel. |
+| `--fail-fast` | no | `false` | Terminate remaining workers as soon as one fails, instead of letting all finish. |
+| `-h`, `--help` | no | | Show help and exit. |
+| `-V`, `--version` | no | | Print version information and exit. |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Every test passed on every worker. |
+| `1` | Execution completed, but at least one test failed or a worker crashed. |
+| `2` | Configuration error — invalid CLI arguments, or a pre-flight failure (e.g. the project isn't a Maven project). |
+| `3` | Internal error — an unexpected exception, not a normal build outcome. |
+
+### Example output
+
+```
+[15:41:23.485] [worker-2] Started batch batch-2
+[15:41:23.535] [worker-1] Started batch batch-1
+[15:41:41.282] [worker-2] Running BetaTest
+[15:41:41.375] [worker-1] Running AlphaTest
+[15:41:41.878] [worker-2] 7 passed, 0 failed, 0 skipped in 19s
+[15:41:53.662] [worker-1] 5 passed, 0 failed, 0 skipped in 30s
+
+Aggregating reports...
+12 passed, 0 failed, 0 skipped (12 total)
+Finished in 30s.
+BUILD SUCCESSFUL
+```
+
+Each worker's lines are rendered in a consistent color for the duration of the run, so output from workers running concurrently stays easy to follow. Set the `NO_COLOR` environment variable to disable this.
+
+## Architecture
+
+Build Runner follows **Hexagonal Architecture (Ports & Adapters)**.
+
+```
+                       INPUT ADAPTERS
+                CLI (picocli) · future: REST
+                            |
+                       input port
+                            v
+                      CORE HEXAGON
+          SchedulingEngine · WorkerManager · ResultAggregator
+                            |
+                      output ports
+                            v
+                      OUTPUT ADAPTERS
+       Docker (workers) · Maven (discovery) · Console (reporting)
+```
+
+The **core** (`org.setu.core`) holds the domain model and orchestration logic — scheduling, worker lifecycle management, result aggregation — and has zero dependency on Docker, Maven, or the CLI. It only knows about the **ports** it depends on: interfaces like `WorkerPort`, `ProjectAnalysisPort`, `TestDiscoveryPort`, and `ReportingPort`. Every concrete technology lives in an **adapter** (`org.setu.adapter`) that implements one of those ports.
+
+### Why this architecture
+
+- **The core logic has to outlive any one technology choice.** Docker, Maven, and the console renderer are all implementation details; none of them should leak into how tests get scheduled or how results get merged. Swapping Docker for a different execution backend, or adding a Gradle discovery adapter, means writing a new adapter against an existing port — the scheduling and aggregation logic in the core doesn't change at all.
+- **It matches the project's own goal of being CI-platform agnostic.** Because the core has no framework or platform dependency, the same scheduling/aggregation logic works whether it's driven from a shell, a future REST adapter, or embedded elsewhere.
+- **It keeps the hardest logic independently testable.** `SchedulingEngine`, `WorkerManager`, and `ResultAggregator` are tested entirely against fake or mocked ports — no Docker daemon or real Maven project needed to verify batching, fail-fast behavior, or aggregation correctness. Every output adapter (`DockerWorkerAdapter`, `MavenTestDiscoveryAdapter`, and so on) is likewise tested in isolation against a mocked client rather than the real infrastructure it drives.
+- **Each adapter has a single, narrow responsibility.** The CLI only parses arguments and translates outcomes into exit codes — it contains no scheduling logic. `DockerWorkerAdapter` only knows how to run a batch in a container — it has no idea how batches were formed. Keeping each piece this small is what makes the system safe to keep extending: more runners, more scheduling strategies, more output adapters, without having to redesign the core to fit them in.
+
+## Project status
+
+Early development. Currently supports Maven + JUnit projects, executed in Docker containers on a single machine, with even (count-based) batch distribution. See `CLAUDE.md` for the full architecture reference and roadmap — historical-duration-aware scheduling, Spring-context grouping, flaky test detection, and additional execution backends are tracked there as future extensions, not yet implemented.
