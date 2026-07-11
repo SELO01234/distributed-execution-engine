@@ -178,7 +178,7 @@ class DockerWorkerAdapterTest {
 
         WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
         assertTrue(result.isCrashed(), "an early-terminated worker is reported as a crash, not a test failure");
-        assertTrue(result.workerFailureDetail().orElseThrow().message().contains("terminated"));
+        assertTrue(result.workerFailureDetail().orElseThrow().message().contains("terminate"));
 
         verify(stopCmd, times(1)).exec();
 

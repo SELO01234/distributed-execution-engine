@@ -1,17 +1,79 @@
 package org.setu;
 
-//TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or
-// click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
-public class Main {
-    public static void main(String[] args) {
-        //TIP Press <shortcut actionId="ShowIntentionActions"/> with your caret at the highlighted text
-        // to see how IntelliJ IDEA suggests fixing it.
-        System.out.printf("Hello and welcome!");
+import com.github.dockerjava.api.DockerClient;
+import org.setu.adapter.in.cli.BuildRunnerCommand;
+import org.setu.adapter.out.console.ConsoleRenderingAdapter;
+import org.setu.adapter.out.docker.DockerWorkerAdapter;
+import org.setu.adapter.out.maven.MavenProjectAnalysisAdapter;
+import org.setu.adapter.out.maven.MavenTestDiscoveryAdapter;
+import org.setu.core.ports.in.RunExecutionUseCase;
+import org.setu.core.ports.out.ProjectAnalysisPort;
+import org.setu.core.ports.out.ReportingPort;
+import org.setu.core.ports.out.TestDiscoveryPort;
+import org.setu.core.ports.out.WorkerPort;
+import org.setu.core.service.ExecutionOrchestrator;
+import org.setu.core.service.ResultAggregator;
+import org.setu.core.service.SchedulingEngine;
+import org.setu.core.service.WorkerManager;
+import org.setu.core.service.scheduling.EvenDistributionStrategy;
 
-        for (int i = 1; i <= 5; i++) {
-            //TIP Press <shortcut actionId="Debug"/> to start debugging your code. We have set one <icon src="AllIcons.Debugger.Db_set_breakpoint"/> breakpoint
-            // for you, but you can always add more by pressing <shortcut actionId="ToggleLineBreakpoint"/>.
-            System.out.println("i = " + i);
+import java.io.IOException;
+import java.io.UncheckedIOException;
+
+/**
+ * The application's composition root.
+ *
+ * <p>Per CLAUDE.md's layer mapping, this is the one place allowed to know
+ * about every concrete adapter and core service at once: it assembles the
+ * Maven and Docker output adapters, the console reporting adapter, and the
+ * core services behind a {@link RunExecutionUseCase}, then hands off to
+ * {@link BuildRunnerCommand} for argument parsing, execution, and exit-code
+ * translation. No other class in the codebase constructs a concrete adapter
+ * or wires the core services together.
+ *
+ * <p>Only the Maven/Docker adapters are wired in today, matching {@link
+ * BuildRunnerCommand}'s currently supported {@code --runner} values. Adding
+ * a future runner means adding its adapters and selecting between them here,
+ * not changing the core.
+ */
+public final class Main {
+
+    private Main() {
+    }
+
+    public static void main(String[] args) {
+        int exitCode;
+        try (DockerClient dockerClient = DockerWorkerAdapter.createDefaultDockerClient()) {
+            RunExecutionUseCase runExecutionUseCase = buildUseCase(dockerClient);
+            exitCode = BuildRunnerCommand.run(runExecutionUseCase, args);
+        } catch (IOException e) {
+            throw new UncheckedIOException("failed to close Docker client", e);
         }
+        System.exit(exitCode);
+    }
+
+    /**
+     * Assembles the concrete output adapters and core services into a single
+     * {@link RunExecutionUseCase}, mirroring the dependency graph documented
+     * in CLAUDE.md's "High-Level Architecture" diagram.
+     */
+    private static RunExecutionUseCase buildUseCase(DockerClient dockerClient) {
+        ProjectAnalysisPort projectAnalysisPort = new MavenProjectAnalysisAdapter();
+        TestDiscoveryPort testDiscoveryPort = new MavenTestDiscoveryAdapter();
+        WorkerPort workerPort = new DockerWorkerAdapter(dockerClient);
+        ReportingPort reportingPort = new ConsoleRenderingAdapter();
+
+        SchedulingEngine schedulingEngine = new SchedulingEngine(new EvenDistributionStrategy());
+        WorkerManager workerManager = new WorkerManager(workerPort);
+        ResultAggregator resultAggregator = new ResultAggregator();
+
+        return new ExecutionOrchestrator(
+                projectAnalysisPort,
+                testDiscoveryPort,
+                schedulingEngine,
+                workerManager,
+                resultAggregator,
+                reportingPort
+        );
     }
 }
