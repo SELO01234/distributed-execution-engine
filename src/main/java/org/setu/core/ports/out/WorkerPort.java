@@ -57,6 +57,17 @@ public interface WorkerPort {
      *                    concurrently with each other) and must never let a
      *                    listener exception abort the worker
      * @return a handle to the started worker
+     * @throws RuntimeException if the worker cannot even be started (e.g. the
+     *                           execution technology is unreachable). This is
+     *                           the sanctioned way to report a failure to
+     *                           <em>start</em> a worker, as distinct from a
+     *                           failure discovered after it started, which is
+     *                           instead reported through the returned
+     *                           handle's {@link WorkerHandle#result()} (using
+     *                           {@link WorkerResult#crashed}). Callers must be
+     *                           prepared to catch this and treat the batch as
+     *                           failed rather than started — no handle exists
+     *                           to await or terminate in this case.
      */
     WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerEventListener listener);
 
@@ -71,7 +82,7 @@ public interface WorkerPort {
      */
     @FunctionalInterface
     interface WorkerEventListener {
-        void onEvent(WorkerEvent event);
+        void onWorkerEvent(WorkerEvent event);
     }
 
     /**
@@ -119,6 +130,13 @@ public interface WorkerPort {
          * earlier call to this method. Callers (the {@code WorkerManager}
          * service) may call {@code terminate()} on any handle regardless of
          * whether it is still in flight, and may call it more than once.
+         *
+         * <p>Unlike {@link #submit}, this call is <strong>not</strong>
+         * required to be non-blocking: an implementation backed by a real
+         * execution technology may take noticeable time to stop it (e.g. an
+         * HTTP round-trip to stop a Docker container), so callers must never
+         * invoke this synchronously on a thread that must stay responsive
+         * (e.g. inline within another handle's completion callback).
          */
         void terminate();
     }

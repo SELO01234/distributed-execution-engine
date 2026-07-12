@@ -64,7 +64,7 @@ class ExecutionOrchestratorTest {
         RecordingReportingPort reportingPort = new RecordingReportingPort();
         WorkerPort workerPort = (batch, projectPath, listener) -> {
             WorkerId workerId = new WorkerId("worker-" + batch.id().value());
-            listener.onEvent(new WorkerEvent.Started(workerId, Instant.now(), batch.id()));
+            listener.onWorkerEvent(new WorkerEvent.Started(workerId, Instant.now(), batch.id()));
             List<TestResult> testResults = batch.testUnits().stream()
                     .map(unit -> TestResult.passed(unit.id(), Duration.ofMillis(1)))
                     .toList();

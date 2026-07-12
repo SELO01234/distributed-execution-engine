@@ -17,7 +17,7 @@ final class WorkerEventListeners {
 
     static void safeEmit(WorkerPort.WorkerEventListener listener, WorkerEvent event) {
         try {
-            listener.onEvent(event);
+            listener.onWorkerEvent(event);
         } catch (RuntimeException listenerFailure) {
             // Per WorkerPort#submit's contract, a misbehaving listener must
             // never be allowed to abort the worker.
