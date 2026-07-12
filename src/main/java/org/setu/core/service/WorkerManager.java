@@ -2,6 +2,7 @@ package org.setu.core.service;
 
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.FailureDetail;
+import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.ports.out.WorkerPort;
@@ -149,6 +150,32 @@ public final class WorkerManager {
         resultIndexByHandle.forEach((handle, index) -> results[index] = awaitResult(handle));
 
         return List.of(results);
+    }
+
+    /**
+     * Relays the underlying {@link WorkerPort}'s report of the total resource
+     * capacity currently available to run workers, so that callers needing a
+     * pre-flight capacity picture (e.g. {@code ExecutionOrchestrator}) only
+     * need a reference to this manager rather than a separate {@link WorkerPort}
+     * reference alongside it.
+     *
+     * @return the total resource capacity currently available
+     */
+    public ResourceProfile describeAvailableCapacity() {
+        return workerPort.describeAvailableCapacity();
+    }
+
+    /**
+     * Relays the underlying {@link WorkerPort}'s report of a single worker's
+     * expected resource footprint, so that callers needing a pre-flight
+     * capacity picture (e.g. {@code ExecutionOrchestrator}) only need a
+     * reference to this manager rather than a separate {@link WorkerPort}
+     * reference alongside it.
+     *
+     * @return the estimated resource footprint of a single worker
+     */
+    public ResourceProfile describePerWorkerCost() {
+        return workerPort.describePerWorkerCost();
     }
 
     /**

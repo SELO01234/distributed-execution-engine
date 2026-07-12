@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.setu.core.domain.BatchId;
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.FailureDetail;
+import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.TestResult;
 import org.setu.core.domain.TestUnit;
 import org.setu.core.domain.TestUnitId;
@@ -35,7 +36,7 @@ class WorkerManagerTest {
         WorkerResult resultB = failed(batchB, "worker-b");
         Map<BatchId, WorkerResult> canned = Map.of(batchA.id(), resultA, batchB.id(), resultB);
 
-        WorkerPort port = (batch, projectPath, listener) -> immediateHandle(canned.get(batch.id()));
+        WorkerPort port = stubbedCapacityPort((batch, projectPath, listener) -> immediateHandle(canned.get(batch.id())));
 
         List<WorkerResult> results = new WorkerManager(port)
                 .runBatches(List.of(batchA, batchB), Path.of("."), false, event -> { });
@@ -54,7 +55,7 @@ class WorkerManagerTest {
         AtomicInteger terminateCalls = new AtomicInteger();
         WorkerId survivorId = new WorkerId("worker-survivor");
 
-        WorkerPort port = (batch, projectPath, listener) -> {
+        WorkerPort port = stubbedCapacityPort((batch, projectPath, listener) -> {
             if (batch.id().equals(survivingBatch.id())) {
                 // Never completes on its own; only completes once terminate() is invoked,
                 // simulating a worker that is genuinely still running its batch.
@@ -70,7 +71,7 @@ class WorkerManagerTest {
             new Thread(() -> future.complete(WorkerResult.crashed(failingId, batch.id(), List.of(), Duration.ZERO,
                     new FailureDetail(null, "boom", null)))).start();
             return handleBackedBy(failingId, batch.id(), future, () -> { });
-        };
+        });
 
         List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
                 new WorkerManager(port).runBatches(List.of(survivingBatch, failingBatch), Path.of("."), true, event -> { }));
@@ -87,12 +88,12 @@ class WorkerManagerTest {
         ExecutionBatch batchB = singleUnitBatch("batch-b", "org.example.BTest");
         WorkerResult resultA = passed(batchA, "worker-a");
 
-        WorkerPort port = (batch, projectPath, listener) -> {
+        WorkerPort port = stubbedCapacityPort((batch, projectPath, listener) -> {
             if (batch.id().equals(batchB.id())) {
                 throw new IllegalStateException("docker daemon unreachable");
             }
             return immediateHandle(resultA);
-        };
+        });
 
         List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batchA, batchB), Path.of("."), false, event -> { });
 
@@ -113,7 +114,7 @@ class WorkerManagerTest {
         AtomicInteger firstTerminateCalls = new AtomicInteger();
         WorkerId firstWorkerId = new WorkerId("worker-first");
 
-        WorkerPort port = (batch, projectPath, listener) -> {
+        WorkerPort port = stubbedCapacityPort((batch, projectPath, listener) -> {
             if (batch.id().equals(firstBatch.id())) {
                 return handleBackedBy(firstWorkerId, batch.id(), firstFuture, () -> {
                     firstTerminateCalls.incrementAndGet();
@@ -125,7 +126,7 @@ class WorkerManagerTest {
                 throw new IllegalStateException("worker image not found");
             }
             throw new AssertionError("should never attempt to submit " + batch.id());
-        };
+        });
 
         List<WorkerResult> results = new WorkerManager(port)
                 .runBatches(List.of(firstBatch, failingSubmitBatch, neverAttemptedBatch), Path.of("."), true, event -> { });
@@ -153,7 +154,7 @@ class WorkerManagerTest {
         // as opposed to one failure merely cascading into another's termination.
         CyclicBarrier bothFailingWorkersReady = new CyclicBarrier(2);
 
-        WorkerPort port = (batch, projectPath, listener) -> {
+        WorkerPort port = stubbedCapacityPort((batch, projectPath, listener) -> {
             if (batch.id().equals(survivingBatch.id())) {
                 // Never completes on its own; only completes once terminate() is invoked,
                 // simulating a worker that is genuinely still running its batch.
@@ -171,7 +172,7 @@ class WorkerManagerTest {
                         new FailureDetail(null, "boom", null)));
             }).start();
             return handleBackedBy(failingId, batch.id(), future, () -> { });
-        };
+        });
 
         List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
                 new WorkerManager(port).runBatches(
@@ -202,7 +203,7 @@ class WorkerManagerTest {
         WorkerId firstWorkerId = new WorkerId("worker-first");
         WorkerId secondWorkerId = new WorkerId("worker-second");
 
-        WorkerPort port = (batch, projectPath, listener) -> {
+        WorkerPort port = stubbedCapacityPort((batch, projectPath, listener) -> {
             if (batch.id().equals(firstBatch.id())) {
                 return handleBackedBy(firstWorkerId, batch.id(), firstFuture, () -> {
                     firstTerminateCalls.incrementAndGet();
@@ -218,7 +219,7 @@ class WorkerManagerTest {
                 });
             }
             throw new IllegalStateException("worker image not found");
-        };
+        });
 
         List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
                 new WorkerManager(port).runBatches(
@@ -231,6 +232,19 @@ class WorkerManagerTest {
         assertEquals(1, firstTerminateCalls.get());
         assertEquals(1, secondTerminateCalls.get());
         assertTrue(results.stream().allMatch(WorkerResult::isCrashed));
+    }
+
+    @Test
+    void delegatesCapacityReportingToTheUnderlyingWorkerPort() {
+        ResourceProfile availableCapacity = new ResourceProfile(8, 8192L * 1024 * 1024);
+        ResourceProfile perWorkerCost = new ResourceProfile(1, 1024L * 1024 * 1024);
+        WorkerPort port = stubbedCapacityPort(
+                availableCapacity, perWorkerCost, (batch, projectPath, listener) -> immediateHandle(passed(batch, "worker")));
+
+        WorkerManager manager = new WorkerManager(port);
+
+        assertEquals(availableCapacity, manager.describeAvailableCapacity());
+        assertEquals(perWorkerCost, manager.describePerWorkerCost());
     }
 
     private static void awaitBarrierUninterruptibly(CyclicBarrier barrier) {
@@ -249,7 +263,7 @@ class WorkerManagerTest {
         ExecutionBatch batch = singleUnitBatch("batch-x", "org.example.XTest");
         CompletableFuture<WorkerResult> future = new CompletableFuture<>();
         future.completeExceptionally(new IllegalStateException("adapter exploded"));
-        WorkerPort port = (b, projectPath, listener) -> handleBackedBy(new WorkerId("worker-x"), b.id(), future, () -> { });
+        WorkerPort port = stubbedCapacityPort((b, projectPath, listener) -> handleBackedBy(new WorkerId("worker-x"), b.id(), future, () -> { }));
 
         List<WorkerResult> results = new WorkerManager(port).runBatches(List.of(batch), Path.of("."), false, event -> { });
 
@@ -285,6 +299,45 @@ class WorkerManagerTest {
 
     private static WorkerPort.WorkerHandle immediateHandle(WorkerResult result) {
         return handleBackedBy(result.workerId(), result.batchId(), CompletableFuture.completedFuture(result), () -> { });
+    }
+
+    /**
+     * Wraps a {@link SubmitStub} (the part of {@link WorkerPort} these tests
+     * actually vary) into a full {@link WorkerPort}, reporting comfortably
+     * feasible stub capacity (8 CPU cores / 8192 MB total, 1 core / 1024 MB
+     * per worker) so tests unrelated to capacity reporting are unaffected by
+     * its introduction.
+     */
+    private static WorkerPort stubbedCapacityPort(SubmitStub submit) {
+        return stubbedCapacityPort(
+                new ResourceProfile(8, 8192L * 1024 * 1024),
+                new ResourceProfile(1, 1024L * 1024 * 1024),
+                submit);
+    }
+
+    private static WorkerPort stubbedCapacityPort(
+            ResourceProfile availableCapacity, ResourceProfile perWorkerCost, SubmitStub submit) {
+        return new WorkerPort() {
+            @Override
+            public WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerEventListener listener) {
+                return submit.submit(batch, projectPath, listener);
+            }
+
+            @Override
+            public ResourceProfile describeAvailableCapacity() {
+                return availableCapacity;
+            }
+
+            @Override
+            public ResourceProfile describePerWorkerCost() {
+                return perWorkerCost;
+            }
+        };
+    }
+
+    @FunctionalInterface
+    private interface SubmitStub {
+        WorkerPort.WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerPort.WorkerEventListener listener);
     }
 
     private static WorkerResult passed(ExecutionBatch batch, String workerId) {

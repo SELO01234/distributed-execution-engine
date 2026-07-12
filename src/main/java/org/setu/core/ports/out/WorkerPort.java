@@ -2,6 +2,7 @@ package org.setu.core.ports.out;
 
 import org.setu.core.domain.BatchId;
 import org.setu.core.domain.ExecutionBatch;
+import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.event.WorkerEvent;
@@ -70,6 +71,42 @@ public interface WorkerPort {
      *                           to await or terminate in this case.
      */
     WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerEventListener listener);
+
+    /**
+     * Reports the total resource capacity this execution technology
+     * currently has available to run worker containers.
+     *
+     * <p>Implementations report whatever the underlying execution technology
+     * itself considers available. For example, a Docker-backed
+     * implementation would report whatever the Docker daemon reports for
+     * itself, which correctly reflects platform-specific realities — such as
+     * a Docker Desktop VM's configured resource allocation on Windows/macOS —
+     * rather than the raw host machine's specs. Used together with
+     * {@link #describePerWorkerCost()} by a pre-flight capacity check to
+     * compute how many workers the host can actually support before any are
+     * started.
+     *
+     * <p>This call must not block excessively: implementations are expected
+     * to make at most one lightweight daemon/API call to answer it, not to
+     * perform any expensive discovery, polling, or benchmarking.
+     *
+     * @return the total resource capacity currently available
+     */
+    ResourceProfile describeAvailableCapacity();
+
+    /**
+     * Reports the resource footprint a single worker is expected to consume,
+     * as declared by the concrete execution technology.
+     *
+     * <p>For example, a Docker-backed implementation would read this from
+     * labels on the worker image, falling back to a documented default if the
+     * image declares none. Used together with {@link #describeAvailableCapacity()}
+     * by a pre-flight capacity check to compute how many workers the host can
+     * actually support before any are started.
+     *
+     * @return the estimated resource footprint of a single worker
+     */
+    ResourceProfile describePerWorkerCost();
 
     /**
      * Receives {@link WorkerEvent}s pushed live by a worker as it executes

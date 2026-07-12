@@ -2,6 +2,7 @@ package org.setu.adapter.in.cli;
 
 import org.setu.core.domain.ExecutionRequest;
 import org.setu.core.domain.ExecutionSummary;
+import org.setu.core.domain.exception.InsufficientCapacityException;
 import org.setu.core.domain.exception.ProjectAnalysisException;
 import org.setu.core.domain.exception.TestDiscoveryException;
 import org.setu.core.ports.in.RunExecutionUseCase;
@@ -217,7 +218,7 @@ public final class BuildRunnerCommand implements Callable<Integer> {
         ExecutionSummary summary;
         try {
             summary = runExecutionUseCase.run(request);
-        } catch (ProjectAnalysisException | TestDiscoveryException e) {
+        } catch (ProjectAnalysisException | TestDiscoveryException | InsufficientCapacityException e) {
             return fail(EXIT_CONFIGURATION_ERROR, "pre-flight failure: " + e.getMessage());
         } catch (RuntimeException e) {
             return fail(EXIT_INTERNAL_ERROR, "internal error: " + e.getMessage());

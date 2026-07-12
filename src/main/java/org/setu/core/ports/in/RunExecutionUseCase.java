@@ -2,6 +2,7 @@ package org.setu.core.ports.in;
 
 import org.setu.core.domain.ExecutionRequest;
 import org.setu.core.domain.ExecutionSummary;
+import org.setu.core.domain.exception.InsufficientCapacityException;
 import org.setu.core.domain.exception.ProjectAnalysisException;
 import org.setu.core.domain.exception.TestDiscoveryException;
 
@@ -46,6 +47,12 @@ public interface RunExecutionUseCase {
      *
      * @param request the validated execution configuration
      * @return the final, aggregated outcome of the execution
+     * @throws InsufficientCapacityException if {@code request.maxParallelWorkers()}
+     *                                        exceeds what the execution
+     *                                        technology can currently
+     *                                        support; the cheapest pre-flight
+     *                                        check, so it is thrown before
+     *                                        project analysis even begins
      * @throws ProjectAnalysisException if the project could not be analyzed
      * @throws TestDiscoveryException   if tests could not be discovered
      */

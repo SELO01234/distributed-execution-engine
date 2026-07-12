@@ -4,6 +4,9 @@ import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.CreateContainerCmd;
 import com.github.dockerjava.api.command.CreateContainerResponse;
+import com.github.dockerjava.api.command.InfoCmd;
+import com.github.dockerjava.api.command.InspectImageCmd;
+import com.github.dockerjava.api.command.InspectImageResponse;
 import com.github.dockerjava.api.command.LogContainerCmd;
 import com.github.dockerjava.api.command.RemoveContainerCmd;
 import com.github.dockerjava.api.command.StartContainerCmd;
@@ -12,8 +15,10 @@ import com.github.dockerjava.api.command.WaitContainerCmd;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Bind;
+import com.github.dockerjava.api.model.ContainerConfig;
 import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.HostConfig;
+import com.github.dockerjava.api.model.Info;
 import com.github.dockerjava.api.model.StreamType;
 import com.github.dockerjava.api.model.WaitResponse;
 import org.junit.jupiter.api.Test;
@@ -21,6 +26,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.setu.core.domain.BatchId;
 import org.setu.core.domain.ExecutionBatch;
+import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.TestOutcome;
 import org.setu.core.domain.TestResult;
 import org.setu.core.domain.TestUnit;
@@ -35,6 +41,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -42,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -221,6 +229,7 @@ class DockerWorkerAdapterTest {
         DockerClient dockerClient = mock(DockerClient.class);
         ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");
 
+        stubInspectImage(dockerClient, Map.of());
         CreateContainerCmd createCmd = mock(CreateContainerCmd.class, RETURNS_SELF);
         when(dockerClient.createContainerCmd(anyString())).thenReturn(createCmd);
         when(createCmd.exec()).thenThrow(new NotFoundException("no such image: build-runner/worker:test"));
@@ -318,6 +327,127 @@ class DockerWorkerAdapterTest {
         assertTrue(result.isSuccessful());
     }
 
+    @Test
+    void describeAvailableCapacityReadsNCpuAndMemTotalFromDockerInfo() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubInfo(dockerClient, 8, 17_179_869_184L);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        ResourceProfile capacity = adapter.describeAvailableCapacity();
+
+        assertEquals(new ResourceProfile(8, 17_179_869_184L), capacity);
+    }
+
+    @Test
+    void describeAvailableCapacityThrowsClearExceptionWhenNCpuIsNull() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubInfo(dockerClient, null, 17_179_869_184L);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+
+        assertThrows(IllegalStateException.class, adapter::describeAvailableCapacity);
+    }
+
+    @Test
+    void describeAvailableCapacityThrowsClearExceptionWhenMemTotalIsNull() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubInfo(dockerClient, 8, null);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+
+        assertThrows(IllegalStateException.class, adapter::describeAvailableCapacity);
+    }
+
+    @Test
+    void describePerWorkerCostParsesLabelsFromInspectImage() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubInspectImage(dockerClient, Map.of(
+                DockerWorkerAdapter.LABEL_CPU_CORES, "2",
+                DockerWorkerAdapter.LABEL_MEMORY_MB, "2048"));
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        ResourceProfile cost = adapter.describePerWorkerCost();
+
+        assertEquals(new ResourceProfile(2, 2048L * 1024 * 1024), cost);
+        // Cached: a second call must not re-inspect the image.
+        adapter.describePerWorkerCost();
+        verify(dockerClient, times(1)).inspectImageCmd(anyString());
+    }
+
+    @Test
+    void describePerWorkerCostFallsBackToDefaultsWhenLabelsAreMissing() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubInspectImage(dockerClient, Map.of());
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        ResourceProfile cost = adapter.describePerWorkerCost();
+
+        assertEquals(new ResourceProfile(
+                DockerWorkerAdapter.DEFAULT_PER_WORKER_CPU_CORES,
+                DockerWorkerAdapter.DEFAULT_PER_WORKER_MEMORY_MB * 1024 * 1024), cost);
+    }
+
+    @Test
+    void describePerWorkerCostFallsBackToDefaultsWhenLabelsAreUnparseable() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubInspectImage(dockerClient, Map.of(
+                DockerWorkerAdapter.LABEL_CPU_CORES, "not-a-number",
+                DockerWorkerAdapter.LABEL_MEMORY_MB, "0"));
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        ResourceProfile cost = adapter.describePerWorkerCost();
+
+        assertEquals(new ResourceProfile(
+                DockerWorkerAdapter.DEFAULT_PER_WORKER_CPU_CORES,
+                DockerWorkerAdapter.DEFAULT_PER_WORKER_MEMORY_MB * 1024 * 1024), cost);
+    }
+
+    @Test
+    void createContainerEnforcesTheSameCpuAndMemoryLimitsDescribePerWorkerCostReports() throws Exception {
+        DockerClient dockerClient = mock(DockerClient.class);
+        ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");
+
+        CreateContainerCmd createCmd = stubCreateContainer(dockerClient, CONTAINER_ID);
+        stubStartContainer(dockerClient, CONTAINER_ID);
+        stubLogStream(dockerClient, CONTAINER_ID);
+        stubWaitContainer(dockerClient, CONTAINER_ID, 0);
+        stubRemoveContainer(dockerClient, CONTAINER_ID);
+        // Overrides stubCreateContainer's default empty-labels inspectImageCmd
+        // stub with real values, since Mockito's most recent stub wins.
+        stubInspectImage(dockerClient, Map.of(
+                DockerWorkerAdapter.LABEL_CPU_CORES, "2",
+                DockerWorkerAdapter.LABEL_MEMORY_MB, "2048"));
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        ResourceProfile expectedCost = adapter.describePerWorkerCost();
+
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
+        handle.result().get(5, TimeUnit.SECONDS);
+
+        ArgumentCaptor<HostConfig> hostConfigCaptor = ArgumentCaptor.forClass(HostConfig.class);
+        verify(createCmd).withHostConfig(hostConfigCaptor.capture());
+        HostConfig hostConfig = hostConfigCaptor.getValue();
+        assertEquals(expectedCost.cpuCores() * 1_000_000_000L, hostConfig.getNanoCPUs());
+        assertEquals(expectedCost.memoryBytes(), hostConfig.getMemory());
+        // Only ever inspected once, even though both describePerWorkerCost()
+        // and createContainer() (via submit()) needed the value.
+        verify(dockerClient, times(1)).inspectImageCmd(anyString());
+    }
+
+    private static void stubInfo(DockerClient dockerClient, Integer ncpu, Long memTotal) {
+        InfoCmd infoCmd = mock(InfoCmd.class, RETURNS_SELF);
+        when(dockerClient.infoCmd()).thenReturn(infoCmd);
+        Info info = new Info().withNCPU(ncpu).withMemTotal(memTotal);
+        when(infoCmd.exec()).thenReturn(info);
+    }
+
+    private static void stubInspectImage(DockerClient dockerClient, Map<String, String> labels) {
+        InspectImageCmd inspectCmd = mock(InspectImageCmd.class, RETURNS_SELF);
+        when(dockerClient.inspectImageCmd(anyString())).thenReturn(inspectCmd);
+        InspectImageResponse response = new InspectImageResponse().withConfig(new ContainerConfig().withLabels(labels));
+        when(inspectCmd.exec()).thenReturn(response);
+    }
+
     private static ExecutionBatch singleUnitBatch(String batchId, String className) {
         TestUnit unit = TestUnit.ofClass(new TestUnitId(className), className);
         return new ExecutionBatch(new BatchId(batchId), List.of(unit));
@@ -329,6 +459,14 @@ class DockerWorkerAdapterTest {
         CreateContainerResponse response = new CreateContainerResponse();
         response.setId(containerId);
         when(createCmd.exec()).thenReturn(response);
+        // createContainer() now calls describePerWorkerCost(), which inspects
+        // the image, before it ever calls createContainerCmd(...).exec() —
+        // stub a harmless empty-labels response by default (falls back to the
+        // DEFAULT_PER_WORKER_* constants) so tests that don't care about the
+        // resource-cost values still get a working container-creation path.
+        // A test that does care can call stubInspectImage(...) again
+        // afterwards to override this with specific label values.
+        stubInspectImage(dockerClient, Map.of());
         return createCmd;
     }
 

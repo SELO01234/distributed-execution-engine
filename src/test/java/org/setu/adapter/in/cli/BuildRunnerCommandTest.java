@@ -8,6 +8,7 @@ import org.setu.core.domain.ExecutionSummary;
 import org.setu.core.domain.FailureDetail;
 import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
+import org.setu.core.domain.exception.InsufficientCapacityException;
 import org.setu.core.domain.exception.ProjectAnalysisException;
 import org.setu.core.domain.exception.TestDiscoveryException;
 import org.setu.core.ports.in.RunExecutionUseCase;
@@ -149,6 +150,17 @@ class BuildRunnerCommandTest {
     void testDiscoveryExceptionIsMappedToConfigurationErrorExitCode(@TempDir Path path) {
         FakeRunExecutionUseCase useCase = new FakeRunExecutionUseCase();
         useCase.exceptionToThrow = new TestDiscoveryException("corrupt test index");
+
+        int exitCode = execute(useCase, "--path=" + path, "--runner=maven");
+
+        assertEquals(BuildRunnerCommand.EXIT_CONFIGURATION_ERROR, exitCode);
+        assertTrue(useCase.invoked);
+    }
+
+    @Test
+    void insufficientCapacityExceptionIsMappedToConfigurationErrorExitCode(@TempDir Path path) {
+        FakeRunExecutionUseCase useCase = new FakeRunExecutionUseCase();
+        useCase.exceptionToThrow = new InsufficientCapacityException("requested 8 workers but only 3 available");
 
         int exitCode = execute(useCase, "--path=" + path, "--runner=maven");
 

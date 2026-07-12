@@ -6,12 +6,15 @@ import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.ExecutionRequest;
 import org.setu.core.domain.ExecutionSummary;
 import org.setu.core.domain.ProjectMetadata;
+import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.TestResult;
 import org.setu.core.domain.TestUnit;
 import org.setu.core.domain.TestUnitId;
 import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.event.WorkerEvent;
+import org.setu.core.domain.exception.InsufficientCapacityException;
+import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
 import org.setu.core.ports.out.WorkerPort;
 import org.setu.core.service.scheduling.EvenDistributionStrategy;
@@ -26,17 +29,23 @@ import java.util.concurrent.CompletableFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class ExecutionOrchestratorTest {
 
     @Test
     void shortCircuitsWithAnEmptySuccessfulSummaryWhenNoTestsAreDiscovered() {
         List<ExecutionBatch> submittedBatches = new ArrayList<>();
-        WorkerPort workerPort = (batch, projectPath, listener) -> {
+        WorkerPort workerPort = stubbedCapacityPort((batch, projectPath, listener) -> {
             submittedBatches.add(batch);
             throw new AssertionError("no batch should ever be submitted when there are no tests");
-        };
+        });
         RecordingReportingPort reportingPort = new RecordingReportingPort();
 
         ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
@@ -62,7 +71,7 @@ class ExecutionOrchestratorTest {
         TestUnit unitB = TestUnit.ofClass(new TestUnitId("org.example.BTest"), "org.example.BTest");
 
         RecordingReportingPort reportingPort = new RecordingReportingPort();
-        WorkerPort workerPort = (batch, projectPath, listener) -> {
+        WorkerPort workerPort = stubbedCapacityPort((batch, projectPath, listener) -> {
             WorkerId workerId = new WorkerId("worker-" + batch.id().value());
             listener.onWorkerEvent(new WorkerEvent.Started(workerId, Instant.now(), batch.id()));
             List<TestResult> testResults = batch.testUnits().stream()
@@ -70,7 +79,7 @@ class ExecutionOrchestratorTest {
                     .toList();
             WorkerResult result = WorkerResult.completed(workerId, batch.id(), testResults, List.of(), Duration.ofMillis(1));
             return handle(workerId, batch.id(), result);
-        };
+        });
 
         ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
                 path -> ProjectMetadata.of(path, "maven"),
@@ -87,6 +96,168 @@ class ExecutionOrchestratorTest {
         assertTrue(summary.isSuccessful());
         assertFalse(reportingPort.events.isEmpty());
         assertSame(summary, reportingPort.lastSummary);
+    }
+
+    @Test
+    void rejectsARequestWhoseMaxParallelWorkersExceedsFeasibleCapacityBeforeAnalyzingTheProject() {
+        // 8 CPU cores / 8192 MB total, 1 core / 1024 MB per worker: usable capacity
+        // after the 10% reserve is 7.2 cores and 7372.8 MB, so at most 7 workers are
+        // feasible (memory is the binding dimension: floor(7372.8 / 1024) = 7).
+        WorkerPort workerPort = stubbedCapacityPort(
+                new ResourceProfile(8, 8192L * 1024 * 1024),
+                new ResourceProfile(1, 1024L * 1024 * 1024),
+                (batch, projectPath, listener) -> {
+                    throw new AssertionError("no batch should ever be submitted when capacity is insufficient");
+                });
+        ProjectAnalysisPort projectAnalysisPort = mock(ProjectAnalysisPort.class);
+        when(projectAnalysisPort.analyze(any())).thenReturn(ProjectMetadata.of(Path.of("."), "maven"));
+        RecordingReportingPort reportingPort = new RecordingReportingPort();
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                projectAnalysisPort,
+                metadata -> List.of(),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(),
+                reportingPort
+        );
+
+        InsufficientCapacityException exception = assertThrows(InsufficientCapacityException.class,
+                () -> orchestrator.run(ExecutionRequest.of(Path.of("."), 8)));
+
+        assertTrue(exception.getMessage().contains("--max-workers=8"));
+        assertTrue(exception.getMessage().contains("8 CPU core(s), 8192 MB memory"));
+        assertTrue(exception.getMessage().contains("7"));
+        verify(projectAnalysisPort, never()).analyze(any());
+    }
+
+    @Test
+    void proceedsWhenRequestedWorkersExactlyEqualsMaxFeasibleWorkersBoundary() {
+        // Same 8 CPU cores / 8192 MB total, 1 core / 1024 MB per worker capacity as
+        // rejectsARequestWhoseMaxParallelWorkersExceedsFeasibleCapacityBeforeAnalyzingTheProject,
+        // where maxFeasibleWorkers is 7 (memory-bound). Requesting exactly 7 — the
+        // "<=" boundary — must be accepted, not rejected.
+        TestUnit unit = TestUnit.ofClass(new TestUnitId("org.example.ATest"), "org.example.ATest");
+        WorkerPort workerPort = stubbedCapacityPort(
+                new ResourceProfile(8, 8192L * 1024 * 1024),
+                new ResourceProfile(1, 1024L * 1024 * 1024),
+                (batch, projectPath, listener) -> {
+                    WorkerId workerId = new WorkerId("worker-" + batch.id().value());
+                    WorkerResult result = WorkerResult.completed(workerId, batch.id(),
+                            List.of(TestResult.passed(unit.id(), Duration.ofMillis(1))), List.of(), Duration.ofMillis(1));
+                    return handle(workerId, batch.id(), result);
+                });
+        RecordingReportingPort reportingPort = new RecordingReportingPort();
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                path -> ProjectMetadata.of(path, "maven"),
+                metadata -> List.of(unit),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(),
+                reportingPort
+        );
+
+        ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 7));
+
+        assertEquals(1, summary.totalTests());
+        assertTrue(summary.isSuccessful());
+    }
+
+    @Test
+    void acceptsExactIntegerFeasibleWorkerRatioAtCapacityBoundary() {
+        // 100 CPU cores total (memory left generous so CPU is the binding
+        // dimension) and 10 CPU cores per worker: the usable-capacity/per-worker
+        // ratio is exactly 9 (100 * 90 / 100 / 10 = 9) with no remainder in exact
+        // arithmetic. This is precisely the shape of input a double-based
+        // `usableCpuCores = total * (1 - 0.10)` followed by `Math.floor` would be
+        // least trustworthy for, since it stakes the accept/reject decision on
+        // floating-point rounding landing on the correct side of an exact integer.
+        // The integer-arithmetic implementation must get this exactly right
+        // regardless of how the underlying double rounding happens to fall.
+        WorkerPort workerPort = stubbedCapacityPort(
+                new ResourceProfile(100, 1_000_000L * 1024 * 1024),
+                new ResourceProfile(10, 1024L * 1024 * 1024),
+                (batch, projectPath, listener) -> {
+                    throw new AssertionError("no batch should ever be submitted from this capacity-only check");
+                });
+        ProjectAnalysisPort projectAnalysisPort = mock(ProjectAnalysisPort.class);
+        when(projectAnalysisPort.analyze(any())).thenReturn(ProjectMetadata.of(Path.of("."), "maven"));
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                projectAnalysisPort,
+                metadata -> List.of(),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(),
+                new RecordingReportingPort()
+        );
+
+        ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 9));
+
+        assertTrue(summary.workerResults().isEmpty());
+        assertTrue(summary.isSuccessful());
+    }
+
+    @Test
+    void rejectsWithANonNumericRecommendationWhenNoWorkersAreFeasibleAtAll() {
+        // 1 CPU core total but 2 CPU cores required per worker: even a single
+        // worker cannot fit within the reserved safety margin, so
+        // maxFeasibleWorkers computes to 0. ExecutionRequest enforces
+        // maxParallelWorkers >= 1 everywhere, so "Reduce --max-workers to 0 or
+        // fewer" would be an instruction the user could never follow — the
+        // message must use a distinct wording instead.
+        WorkerPort workerPort = stubbedCapacityPort(
+                new ResourceProfile(1, 8192L * 1024 * 1024),
+                new ResourceProfile(2, 1024L * 1024 * 1024),
+                (batch, projectPath, listener) -> {
+                    throw new AssertionError("no batch should ever be submitted when capacity is insufficient");
+                });
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                path -> ProjectMetadata.of(path, "maven"),
+                metadata -> List.of(),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(),
+                new RecordingReportingPort()
+        );
+
+        InsufficientCapacityException exception = assertThrows(InsufficientCapacityException.class,
+                () -> orchestrator.run(ExecutionRequest.of(Path.of("."), 1)));
+
+        assertTrue(exception.getMessage().contains("Maximum feasible workers at this capacity: 0"));
+        assertTrue(exception.getMessage().contains("cannot run any workers within the reserved safety margin"));
+        assertFalse(exception.getMessage().contains("Reduce --max-workers to 0"));
+    }
+
+    @Test
+    void proceedsNormallyWhenRequestedWorkersAreWithinFeasibleCapacity() {
+        TestUnit unit = TestUnit.ofClass(new TestUnitId("org.example.ATest"), "org.example.ATest");
+        WorkerPort workerPort = stubbedCapacityPort(
+                new ResourceProfile(8, 8192L * 1024 * 1024),
+                new ResourceProfile(1, 1024L * 1024 * 1024),
+                (batch, projectPath, listener) -> {
+                    WorkerId workerId = new WorkerId("worker-" + batch.id().value());
+                    WorkerResult result = WorkerResult.completed(workerId, batch.id(),
+                            List.of(TestResult.passed(unit.id(), Duration.ofMillis(1))), List.of(), Duration.ofMillis(1));
+                    return handle(workerId, batch.id(), result);
+                });
+        RecordingReportingPort reportingPort = new RecordingReportingPort();
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                path -> ProjectMetadata.of(path, "maven"),
+                metadata -> List.of(unit),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(),
+                reportingPort
+        );
+
+        ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 2));
+
+        assertEquals(1, summary.totalTests());
+        assertTrue(summary.isSuccessful());
     }
 
     private static WorkerPort.WorkerHandle handle(WorkerId workerId, BatchId batchId, WorkerResult result) {
@@ -111,6 +282,45 @@ class ExecutionOrchestratorTest {
                 // not exercised in this test
             }
         };
+    }
+
+    /**
+     * Wraps a {@link SubmitStub} (the part of {@link WorkerPort} these tests
+     * actually vary) into a full {@link WorkerPort}, reporting comfortably
+     * feasible stub capacity (8 CPU cores / 8192 MB total, 1 core / 1024 MB
+     * per worker) so tests unrelated to the capacity pre-flight check are
+     * unaffected by its introduction.
+     */
+    private static WorkerPort stubbedCapacityPort(SubmitStub submit) {
+        return stubbedCapacityPort(
+                new ResourceProfile(8, 8192L * 1024 * 1024),
+                new ResourceProfile(1, 1024L * 1024 * 1024),
+                submit);
+    }
+
+    private static WorkerPort stubbedCapacityPort(
+            ResourceProfile availableCapacity, ResourceProfile perWorkerCost, SubmitStub submit) {
+        return new WorkerPort() {
+            @Override
+            public WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerEventListener listener) {
+                return submit.submit(batch, projectPath, listener);
+            }
+
+            @Override
+            public ResourceProfile describeAvailableCapacity() {
+                return availableCapacity;
+            }
+
+            @Override
+            public ResourceProfile describePerWorkerCost() {
+                return perWorkerCost;
+            }
+        };
+    }
+
+    @FunctionalInterface
+    private interface SubmitStub {
+        WorkerPort.WorkerHandle submit(ExecutionBatch batch, Path projectPath, WorkerPort.WorkerEventListener listener);
     }
 
     private static final class RecordingReportingPort implements ReportingPort {

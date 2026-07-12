@@ -2,9 +2,12 @@ package org.setu.adapter.out.docker;
 
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.CreateContainerResponse;
+import com.github.dockerjava.api.command.InspectImageResponse;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
 import com.github.dockerjava.api.model.Bind;
+import com.github.dockerjava.api.model.ContainerConfig;
 import com.github.dockerjava.api.model.HostConfig;
+import com.github.dockerjava.api.model.Info;
 import com.github.dockerjava.api.model.Volume;
 import com.github.dockerjava.core.DefaultDockerClientConfig;
 import com.github.dockerjava.core.DockerClientImpl;
@@ -12,6 +15,7 @@ import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 import com.github.dockerjava.transport.DockerHttpClient;
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.FailureDetail;
+import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.TestUnit;
 import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
@@ -25,6 +29,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -33,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * {@link WorkerPort} adapter that runs each {@link ExecutionBatch} inside its
@@ -75,6 +81,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * never inspects the project's build tool or invokes it directly, only the
  * worker image does.
  *
+ * <p><b>Capacity pre-flight.</b> {@link #describeAvailableCapacity()} and
+ * {@link #describePerWorkerCost()} let a caller estimate how many workers the
+ * Docker host can support before any are started; {@link #createContainer}
+ * then enforces the exact same per-worker cost as a hard CPU/memory ceiling
+ * on every container it creates, so the estimate is never just advisory.
+ *
  * <p>Every method here depends only on {@link WorkerPort} and the core
  * domain/event types plus {@code docker-java}; it has no dependency on any
  * other output port or adapter (Maven discovery, console rendering, etc).
@@ -103,6 +115,47 @@ public final class DockerWorkerAdapter implements WorkerPort {
     /** Path inside the container that {@link #DEFAULT_MAVEN_REPOSITORY_DIR} is bind-mounted to. */
     static final String CONTAINER_M2_DIR = "/root/.m2";
 
+    /**
+     * Label a worker image may declare on itself to report the number of CPU
+     * cores {@link #describePerWorkerCost()} should attribute to it. Read via
+     * {@code docker inspect}; see {@code src/main/resources/docker/worker/maven/Dockerfile}
+     * for where this project's own bundled image sets it.
+     */
+    public static final String LABEL_CPU_CORES = "org.setu.worker.cpu-cores";
+
+    /**
+     * Label a worker image may declare on itself to report its memory
+     * footprint in megabytes, for {@link #describePerWorkerCost()}. See
+     * {@link #LABEL_CPU_CORES}.
+     */
+    public static final String LABEL_MEMORY_MB = "org.setu.worker.memory-mb";
+
+    /**
+     * Fallback CPU-core cost assumed when the worker image declares no
+     * {@value #LABEL_CPU_CORES} label (or it is unparseable) — e.g. a custom
+     * or user-supplied image with no labels at all.
+     *
+     * <p><b>Must be kept equal to</b> the {@code org.setu.worker.cpu-cores}
+     * {@code LABEL} value in {@code src/main/resources/docker/worker/maven/Dockerfile},
+     * so behavior is identical whether or not this project's own bundled
+     * image's labels happen to be present. If either value changes, update
+     * the other.
+     */
+    public static final int DEFAULT_PER_WORKER_CPU_CORES = 1;
+
+    /**
+     * Fallback memory cost, in megabytes, assumed when the worker image
+     * declares no {@value #LABEL_MEMORY_MB} label (or it is unparseable).
+     *
+     * <p><b>Must be kept equal to</b> the {@code org.setu.worker.memory-mb}
+     * {@code LABEL} value in {@code src/main/resources/docker/worker/maven/Dockerfile}
+     * — see {@link #DEFAULT_PER_WORKER_CPU_CORES}.
+     */
+    public static final long DEFAULT_PER_WORKER_MEMORY_MB = 1024L;
+
+    private static final long BYTES_PER_MEGABYTE = 1024L * 1024L;
+    private static final long NANO_CPUS_PER_CORE = 1_000_000_000L;
+
     private static final String WORKER_ID_PREFIX = "docker-worker-";
     private static final String CONTAINER_NAME_PREFIX = "build-runner-";
     private static final Duration LOG_STREAM_DRAIN_TIMEOUT = Duration.ofSeconds(5);
@@ -111,6 +164,15 @@ public final class DockerWorkerAdapter implements WorkerPort {
     private final String workerImage;
     private final Executor executor;
     private final AtomicLong workerSequence = new AtomicLong();
+
+    /**
+     * Lazily computed, then cached for the lifetime of this adapter instance:
+     * the worker image's declared cost does not change mid-run, and
+     * {@link #createContainer} must enforce exactly the same values
+     * {@link #describePerWorkerCost()} reports, so both read from this one
+     * cache rather than re-inspecting the image on every container creation.
+     */
+    private final AtomicReference<ResourceProfile> perWorkerCostCache = new AtomicReference<>();
 
     /**
      * Creates an adapter using {@link #DEFAULT_WORKER_IMAGE} and an internally
@@ -172,6 +234,100 @@ public final class DockerWorkerAdapter implements WorkerPort {
                 .sslConfig(config.getSSLConfig())
                 .build();
         return DockerClientImpl.getInstance(config, httpClient);
+    }
+
+    /**
+     * Reports whatever the Docker daemon itself considers available, via a
+     * single {@code docker info} call — deliberately not a host-OS syscall,
+     * since on Windows/macOS Docker Desktop runs the daemon inside a
+     * resource-capped VM that differs from the physical host, and the daemon
+     * is the source of truth for what it can actually give to containers.
+     *
+     * @throws IllegalStateException if the daemon's {@code docker info}
+     *                                 response omits NCPU or MemTotal (both
+     *                                 are nullable in {@code docker-java}'s
+     *                                 model); this is a legitimate, if rare,
+     *                                 daemon/environment condition rather
+     *                                 than a bug in this adapter, so it is
+     *                                 reported as a clear pre-flight failure
+     *                                 instead of a raw {@code NullPointerException}
+     */
+    @Override
+    public ResourceProfile describeAvailableCapacity() {
+        Info info = dockerClient.infoCmd().exec();
+        Integer ncpu = info.getNCPU();
+        Long memTotal = info.getMemTotal();
+        if (ncpu == null || memTotal == null) {
+            throw new IllegalStateException(
+                    "Docker daemon did not report CPU/memory capacity (docker info returned null NCPU or MemTotal)"
+                            + " — cannot verify --max-workers against host capacity");
+        }
+        return new ResourceProfile(ncpu, memTotal);
+    }
+
+    /**
+     * Reads {@link #LABEL_CPU_CORES}/{@link #LABEL_MEMORY_MB} off
+     * {@link #workerImage} via {@code docker inspect}, falling back to
+     * {@link #DEFAULT_PER_WORKER_CPU_CORES}/{@link #DEFAULT_PER_WORKER_MEMORY_MB}
+     * for whichever of the two labels is missing or unparseable (including
+     * when the image declares no labels at all). Computed once and cached —
+     * see {@link #perWorkerCostCache}.
+     */
+    @Override
+    public ResourceProfile describePerWorkerCost() {
+        ResourceProfile cached = perWorkerCostCache.get();
+        if (cached != null) {
+            return cached;
+        }
+        ResourceProfile computed = computePerWorkerCost();
+        // A benign race: if two callers compute concurrently before either
+        // publishes, both derive the same value from the same (immutable,
+        // already-built) image, so losing the compareAndSet race just means
+        // discarding a redundant but identical computation.
+        perWorkerCostCache.compareAndSet(null, computed);
+        return perWorkerCostCache.get();
+    }
+
+    private ResourceProfile computePerWorkerCost() {
+        InspectImageResponse response = dockerClient.inspectImageCmd(workerImage).exec();
+        Map<String, String> labels = labelsOf(response);
+        Integer cpuCores = parsePositiveInt(labels.get(LABEL_CPU_CORES));
+        Long memoryMb = parsePositiveLong(labels.get(LABEL_MEMORY_MB));
+        int resolvedCpuCores = cpuCores != null ? cpuCores : DEFAULT_PER_WORKER_CPU_CORES;
+        long resolvedMemoryMb = memoryMb != null ? memoryMb : DEFAULT_PER_WORKER_MEMORY_MB;
+        return new ResourceProfile(resolvedCpuCores, resolvedMemoryMb * BYTES_PER_MEGABYTE);
+    }
+
+    private static Map<String, String> labelsOf(InspectImageResponse response) {
+        ContainerConfig config = response.getConfig();
+        if (config == null || config.getLabels() == null) {
+            return Map.of();
+        }
+        return config.getLabels();
+    }
+
+    private static Integer parsePositiveInt(String value) {
+        if (value == null) {
+            return null;
+        }
+        try {
+            int parsed = Integer.parseInt(value.trim());
+            return parsed >= 1 ? parsed : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static Long parsePositiveLong(String value) {
+        if (value == null) {
+            return null;
+        }
+        try {
+            long parsed = Long.parseLong(value.trim());
+            return parsed >= 1 ? parsed : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     @Override
@@ -276,12 +432,19 @@ public final class DockerWorkerAdapter implements WorkerPort {
      * bind-mounting {@code projectPath} and the local Maven repository cache
      * so the worker image's entrypoint has both the project's source and a
      * warm dependency cache to run against — see this class's Javadoc on
-     * "Project source access".
+     * "Project source access". Also caps the container's CPU and memory to
+     * exactly {@link #describePerWorkerCost()}'s values, so a runaway worker
+     * cannot consume unbounded host resources and the pre-flight capacity
+     * estimate stays true rather than merely advisory.
      */
     private String createContainer(WorkerId workerId, ExecutionBatch batch, Path projectPath) {
-        HostConfig hostConfig = HostConfig.newHostConfig().withBinds(
-                new Bind(projectPath.toAbsolutePath().normalize().toString(), new Volume(CONTAINER_PROJECT_DIR)),
-                new Bind(DEFAULT_MAVEN_REPOSITORY_DIR.toString(), new Volume(CONTAINER_M2_DIR)));
+        ResourceProfile perWorkerCost = describePerWorkerCost();
+        HostConfig hostConfig = HostConfig.newHostConfig()
+                .withBinds(
+                        new Bind(projectPath.toAbsolutePath().normalize().toString(), new Volume(CONTAINER_PROJECT_DIR)),
+                        new Bind(DEFAULT_MAVEN_REPOSITORY_DIR.toString(), new Volume(CONTAINER_M2_DIR)))
+                .withNanoCPUs(perWorkerCost.cpuCores() * NANO_CPUS_PER_CORE)
+                .withMemory(perWorkerCost.memoryBytes());
         CreateContainerResponse response = dockerClient.createContainerCmd(workerImage)
                 .withName(CONTAINER_NAME_PREFIX + workerId.value())
                 .withCmd(buildCommand(batch))

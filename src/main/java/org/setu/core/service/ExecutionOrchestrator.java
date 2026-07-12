@@ -4,8 +4,10 @@ import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.ExecutionRequest;
 import org.setu.core.domain.ExecutionSummary;
 import org.setu.core.domain.ProjectMetadata;
+import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.TestUnit;
 import org.setu.core.domain.WorkerResult;
+import org.setu.core.domain.exception.InsufficientCapacityException;
 import org.setu.core.ports.in.RunExecutionUseCase;
 import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
@@ -30,6 +32,29 @@ import java.util.Objects;
  * intact while still giving the use case a single place to compose them.
  */
 public final class ExecutionOrchestrator implements RunExecutionUseCase {
+
+    /**
+     * The percentage of detected total capacity that is never allocated to
+     * workers, held back as fallback headroom for the host machine and the
+     * execution technology itself (e.g. the Docker daemon).
+     *
+     * <p>Kept as an integer so the feasibility decision in
+     * {@link #verifyCapacity(ExecutionRequest)} can be computed entirely with
+     * integer arithmetic — see {@link #CAPACITY_RESERVE_FRACTION} for why that
+     * matters.
+     */
+    private static final int CAPACITY_RESERVE_PERCENT = 10;
+
+    /**
+     * {@link #CAPACITY_RESERVE_PERCENT} expressed as a fraction, used only for
+     * presentation (formatting the error message below). The accept/reject
+     * decision itself must never use this: {@code total * CAPACITY_RESERVE_FRACTION}
+     * is a {@code double} computation, and when the true usable-capacity/
+     * per-worker-cost ratio lands exactly on an integer, binary floating-point
+     * rounding can push the product a hair below that integer — silently
+     * truncating one whole worker too many if fed into {@code Math.floor}.
+     */
+    private static final double CAPACITY_RESERVE_FRACTION = CAPACITY_RESERVE_PERCENT / 100.0;
 
     private final ProjectAnalysisPort projectAnalysisPort;
     private final TestDiscoveryPort testDiscoveryPort;
@@ -58,6 +83,11 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
     public ExecutionSummary run(ExecutionRequest request) {
         Objects.requireNonNull(request, "request must not be null");
 
+        // Cheapest pre-flight check, and the one that depends least on the
+        // project itself, so it runs before anything else — including
+        // project analysis — to fail as fast as possible.
+        verifyCapacity(request);
+
         Instant startedAt = Instant.now();
 
         ProjectMetadata projectMetadata = projectAnalysisPort.analyze(request.projectPath());
@@ -82,5 +112,83 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
         ExecutionSummary summary = resultAggregator.aggregate(workerResults, startedAt, Instant.now());
         reportingPort.onExecutionSummary(summary);
         return summary;
+    }
+
+    /**
+     * Verifies that {@code request.maxParallelWorkers()} does not exceed how
+     * many workers the execution technology can actually support, given its
+     * currently reported total capacity, a per-worker resource cost, and a
+     * {@link #CAPACITY_RESERVE_FRACTION} safety reserve that is never handed
+     * out to workers.
+     *
+     * @throws InsufficientCapacityException if the request exceeds the
+     *                                        computed maximum feasible worker
+     *                                        count
+     */
+    private void verifyCapacity(ExecutionRequest request) {
+        ResourceProfile totalCapacity = workerManager.describeAvailableCapacity();
+        ResourceProfile perWorkerCost = workerManager.describePerWorkerCost();
+
+        // The actual accept/reject decision is done entirely in integer (long)
+        // arithmetic — no `double` anywhere — so it has no rounding-direction
+        // dependency. `cpuCores` and `memoryBytes` are already integer-valued,
+        // so applying the reserve as "keep (100 - reserve%) / 100" and letting
+        // integer division floor (it already does, for non-negative operands)
+        // gives an exact result instead of one that can drift a hair below a
+        // true integer boundary the way `total * 0.9` can in floating point.
+        // The `long` cast on cpuCores runs first so the multiplication can't
+        // overflow `int` before promotion; `memoryBytes` is already a `long`.
+        long usableCpuCores = (long) totalCapacity.cpuCores() * (100 - CAPACITY_RESERVE_PERCENT) / 100;
+        long usableMemoryBytes = totalCapacity.memoryBytes() * (100 - CAPACITY_RESERVE_PERCENT) / 100;
+
+        int maxFeasibleWorkers = (int) Math.min(
+                usableCpuCores / perWorkerCost.cpuCores(),
+                usableMemoryBytes / perWorkerCost.memoryBytes());
+
+        if (request.maxParallelWorkers() <= maxFeasibleWorkers) {
+            return;
+        }
+
+        // Everything from here on is presentation only (the error message),
+        // so floating-point formatting is fine — it can no longer affect the
+        // decision above.
+        double displayUsableCpuCores = totalCapacity.cpuCores() * (1 - CAPACITY_RESERVE_FRACTION);
+        double displayUsableMemoryBytes = totalCapacity.memoryBytes() * (1 - CAPACITY_RESERVE_FRACTION);
+        double reservedCpuCores = totalCapacity.cpuCores() * CAPACITY_RESERVE_FRACTION;
+        double reservedMemoryBytes = totalCapacity.memoryBytes() * CAPACITY_RESERVE_FRACTION;
+
+        // ExecutionRequest enforces maxParallelWorkers >= 1 everywhere, so "reduce
+        // to 0" is not an instruction the user could ever follow — special-case it.
+        String recommendation = maxFeasibleWorkers == 0
+                ? "This host currently cannot run any workers within the reserved safety margin; "
+                        + "increase the resources available to the execution technology."
+                : "Reduce --max-workers to " + maxFeasibleWorkers
+                        + " or fewer, or increase the resources available to the execution technology.";
+
+        String message = String.format(
+                """
+                Requested --max-workers=%d exceeds what this machine/execution technology can currently support.
+
+                Detected total capacity: %d CPU core(s), %.0f MB memory
+                Reserved safety margin (%.0f%%, never allocated to workers): %.2f CPU core(s), %.0f MB memory
+                Usable capacity after reserve: %.2f CPU core(s), %.0f MB memory
+                Estimated container specs (per worker): %d CPU core(s), %.0f MB memory
+                Maximum feasible workers at this capacity: %d
+
+                %s
+                """,
+                request.maxParallelWorkers(),
+                totalCapacity.cpuCores(), bytesToMb(totalCapacity.memoryBytes()),
+                CAPACITY_RESERVE_FRACTION * 100, reservedCpuCores, bytesToMb(reservedMemoryBytes),
+                displayUsableCpuCores, bytesToMb(displayUsableMemoryBytes),
+                perWorkerCost.cpuCores(), bytesToMb(perWorkerCost.memoryBytes()),
+                maxFeasibleWorkers,
+                recommendation);
+
+        throw new InsufficientCapacityException(message);
+    }
+
+    private static double bytesToMb(double bytes) {
+        return bytes / (1024.0 * 1024.0);
     }
 }
