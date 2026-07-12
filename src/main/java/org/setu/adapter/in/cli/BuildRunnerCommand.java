@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
 
 /**
  * The CLI input adapter for build-runner, e.g.
@@ -117,7 +118,22 @@ public final class BuildRunnerCommand implements Callable<Integer> {
 
     private static final int DEFAULT_MAX_PARALLEL_WORKERS = 4;
 
+    /**
+     * Environment variable consulted for a worker catalog config path when
+     * {@code --config} is not given, so an agent driving many invocations
+     * across different projects/languages can point at the same catalog
+     * file once instead of passing {@code --config} identically every time.
+     */
+    static final String CONFIG_ENV_VAR = "BUILD_RUNNER_CONFIG";
+
     private final RunExecutionUseCaseFactory useCaseFactory;
+
+    /**
+     * Looks up environment variables for resolving {@link #CONFIG_ENV_VAR};
+     * injected (defaulting to {@link System#getenv(String)}) so tests can
+     * supply a fake environment instead of depending on real process state.
+     */
+    private final Function<String, String> envLookup;
 
     /**
      * Injected by picocli at parse time; used only by {@link #fail(int,
@@ -160,6 +176,15 @@ public final class BuildRunnerCommand implements Callable<Integer> {
     )
     private boolean failFast;
 
+    @Option(
+            names = "--config",
+            paramLabel = "<path>",
+            description = "Worker catalog YAML file describing per-runner worker images/resources "
+                    + "(falls back to the " + CONFIG_ENV_VAR + " environment variable if omitted); "
+                    + "if neither is given, the runner's bundled default worker image is used."
+    )
+    private Path config;
+
     /**
      * @param useCaseFactory builds the {@link RunExecutionUseCase} to run
      *                       against, given the validated {@code --runner}
@@ -170,7 +195,18 @@ public final class BuildRunnerCommand implements Callable<Integer> {
      *                       image); must not be {@code null}
      */
     public BuildRunnerCommand(RunExecutionUseCaseFactory useCaseFactory) {
+        this(useCaseFactory, System::getenv);
+    }
+
+    /**
+     * @param useCaseFactory see {@link #BuildRunnerCommand(RunExecutionUseCaseFactory)}
+     * @param envLookup      resolves {@link #CONFIG_ENV_VAR}; package-private
+     *                       so tests can inject a fake environment instead of
+     *                       depending on real process env vars
+     */
+    BuildRunnerCommand(RunExecutionUseCaseFactory useCaseFactory, Function<String, String> envLookup) {
         this.useCaseFactory = Objects.requireNonNull(useCaseFactory, "useCaseFactory must not be null");
+        this.envLookup = Objects.requireNonNull(envLookup, "envLookup must not be null");
     }
 
     /**
@@ -208,7 +244,7 @@ public final class BuildRunnerCommand implements Callable<Integer> {
 
         RunExecutionUseCase runExecutionUseCase;
         try {
-            runExecutionUseCase = useCaseFactory.create(runner);
+            runExecutionUseCase = useCaseFactory.create(runner, effectiveConfigPath());
         } catch (RuntimeException e) {
             return fail(EXIT_CONFIGURATION_ERROR, "could not prepare runner '" + runner + "': " + e.getMessage());
         }
@@ -268,6 +304,29 @@ public final class BuildRunnerCommand implements Callable<Integer> {
         if (maxParallelWorkers < 1) {
             return "build-runner: --max-workers must be at least 1, was: " + maxParallelWorkers;
         }
+        Path effectiveConfig = effectiveConfigPath();
+        if (effectiveConfig != null && !Files.isRegularFile(effectiveConfig)) {
+            return "build-runner: --config must be an existing file: " + effectiveConfig;
+        }
         return null;
+    }
+
+    /**
+     * Resolves the worker catalog config path to actually use: {@code
+     * --config} if given, otherwise {@link #CONFIG_ENV_VAR} if set to a
+     * non-blank value, otherwise {@code null} (no catalog — the runner's
+     * bundled default applies). Resolved once through this single method so
+     * both {@link #validate()}'s existence check and {@link #call()}'s use
+     * of the value agree on exactly the same path, whichever source it came
+     * from.
+     *
+     * @return the effective config path, or {@code null} if none was supplied
+     */
+    private Path effectiveConfigPath() {
+        if (config != null) {
+            return config;
+        }
+        String envValue = envLookup.apply(CONFIG_ENV_VAR);
+        return envValue != null && !envValue.isBlank() ? Path.of(envValue) : null;
     }
 }

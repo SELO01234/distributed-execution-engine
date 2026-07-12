@@ -403,6 +403,57 @@ class DockerWorkerAdapterTest {
     }
 
     @Test
+    void describePerWorkerCostReturnsExplicitCostWithoutInspectingTheImage() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        ResourceProfile explicitCost = new ResourceProfile(4, 4096L * 1024 * 1024);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run, explicitCost);
+        ResourceProfile cost = adapter.describePerWorkerCost();
+
+        assertEquals(explicitCost, cost);
+        verify(dockerClient, never()).inspectImageCmd(anyString());
+    }
+
+    @Test
+    void threeArgConstructorWithExplicitCostUsesADefaultExecutorAndSkipsLabelInspection() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        ResourceProfile explicitCost = new ResourceProfile(1, 512L * 1024 * 1024);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", explicitCost);
+
+        assertEquals(explicitCost, adapter.describePerWorkerCost());
+        verify(dockerClient, never()).inspectImageCmd(anyString());
+    }
+
+    @Test
+    void createContainerEnforcesAnExplicitCostRatherThanInspectingTheImage() throws Exception {
+        DockerClient dockerClient = mock(DockerClient.class);
+        ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");
+        ResourceProfile explicitCost = new ResourceProfile(3, 3072L * 1024 * 1024);
+
+        CreateContainerCmd createCmd = mock(CreateContainerCmd.class, RETURNS_SELF);
+        when(dockerClient.createContainerCmd(anyString())).thenReturn(createCmd);
+        CreateContainerResponse response = new CreateContainerResponse();
+        response.setId(CONTAINER_ID);
+        when(createCmd.exec()).thenReturn(response);
+        stubStartContainer(dockerClient, CONTAINER_ID);
+        stubLogStream(dockerClient, CONTAINER_ID);
+        stubWaitContainer(dockerClient, CONTAINER_ID, 0);
+        stubRemoveContainer(dockerClient, CONTAINER_ID);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run, explicitCost);
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
+        handle.result().get(5, TimeUnit.SECONDS);
+
+        ArgumentCaptor<HostConfig> hostConfigCaptor = ArgumentCaptor.forClass(HostConfig.class);
+        verify(createCmd).withHostConfig(hostConfigCaptor.capture());
+        HostConfig hostConfig = hostConfigCaptor.getValue();
+        assertEquals(explicitCost.cpuCores() * 1_000_000_000L, hostConfig.getNanoCPUs());
+        assertEquals(explicitCost.memoryBytes(), hostConfig.getMemory());
+        verify(dockerClient, never()).inspectImageCmd(anyString());
+    }
+
+    @Test
     void createContainerEnforcesTheSameCpuAndMemoryLimitsDescribePerWorkerCostReports() throws Exception {
         DockerClient dockerClient = mock(DockerClient.class);
         ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");

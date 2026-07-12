@@ -3,6 +3,8 @@ package org.setu;
 import com.github.dockerjava.api.DockerClient;
 import org.setu.adapter.in.cli.BuildRunnerCommand;
 import org.setu.adapter.in.cli.RunExecutionUseCaseFactory;
+import org.setu.adapter.out.config.WorkerCatalog;
+import org.setu.adapter.out.config.WorkerCatalogLoader;
 import org.setu.adapter.out.console.ConsoleRenderingAdapter;
 import org.setu.adapter.out.docker.DockerWorkerAdapter;
 import org.setu.adapter.out.docker.DockerWorkerImageProvisioner;
@@ -21,6 +23,8 @@ import org.setu.core.service.scheduling.EvenDistributionStrategy;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Path;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -68,8 +72,8 @@ public final class Main {
         try (DockerClient dockerClient = DockerWorkerAdapter.createDefaultDockerClient()) {
             RunExecutionUseCaseFactory useCaseFactory = new RunExecutionUseCaseFactory() {
                 @Override
-                public RunExecutionUseCase create(String runner) {
-                    return buildUseCase(dockerClient, runner);
+                public RunExecutionUseCase create(String runner, Path configPath) {
+                    return buildUseCase(dockerClient, runner, configPath);
                 }
 
                 @Override
@@ -89,14 +93,19 @@ public final class Main {
      * concrete output adapters and core services into a single
      * {@link RunExecutionUseCase}, mirroring the dependency graph documented
      * in CLAUDE.md's "High-Level Architecture" diagram.
+     *
+     * @param configPath a worker catalog config file to resolve {@code
+     *                   runner}'s worker image/resources from (see {@link
+     *                   #resolveWorkerPort}), or {@code null} to use this
+     *                   runner's bundled default image, unchanged from
+     *                   before this parameter existed
      */
-    private static RunExecutionUseCase buildUseCase(DockerClient dockerClient, String runner) {
-        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable(runner);
-        String workerImage = DockerWorkerImageProvisioner.imageTagFor(runner);
+    private static RunExecutionUseCase buildUseCase(DockerClient dockerClient, String runner, Path configPath) {
+        DockerWorkerImageProvisioner provisioner = new DockerWorkerImageProvisioner(dockerClient);
+        WorkerPort workerPort = resolveWorkerPort(dockerClient, provisioner, runner, configPath);
 
         ProjectAnalysisPort projectAnalysisPort = new MavenProjectAnalysisAdapter();
         TestDiscoveryPort testDiscoveryPort = new MavenTestDiscoveryAdapter();
-        WorkerPort workerPort = new DockerWorkerAdapter(dockerClient, workerImage);
         ReportingPort reportingPort = new ConsoleRenderingAdapter();
 
         SchedulingEngine schedulingEngine = new SchedulingEngine(new EvenDistributionStrategy());
@@ -111,5 +120,41 @@ public final class Main {
                 resultAggregator,
                 reportingPort
         );
+    }
+
+    /**
+     * Resolves which worker image (and, optionally, explicit resource cost)
+     * to run {@code runner}'s workers from.
+     *
+     * <p>If {@code configPath} is given and its catalog has a default
+     * runtime for {@code runner}, that entry's image is pulled from its
+     * registry (rather than built from a bundled Dockerfile — no build
+     * context exists for an externally-supplied image) and used, with an
+     * explicit {@link org.setu.core.domain.ResourceProfile} if the entry
+     * declared one. Otherwise (no config, or the catalog doesn't cover this
+     * runner) falls back to exactly today's behavior: the bundled worker
+     * image, built on first use, with cost derived from its Docker labels.
+     */
+    private static WorkerPort resolveWorkerPort(
+            DockerClient dockerClient, DockerWorkerImageProvisioner provisioner, String runner, Path configPath
+    ) {
+        if (configPath != null) {
+            WorkerCatalogLoader catalogLoader = new WorkerCatalogLoader();
+            WorkerCatalog catalog = catalogLoader.load(configPath);
+            Optional<WorkerCatalogLoader.ResolvedRuntime> resolved = catalogLoader.resolveDefault(
+                    catalog,
+                    runner,
+                    DockerWorkerAdapter.DEFAULT_PER_WORKER_CPU_CORES,
+                    DockerWorkerAdapter.DEFAULT_PER_WORKER_MEMORY_MB * 1024L * 1024L);
+            if (resolved.isPresent()) {
+                WorkerCatalogLoader.ResolvedRuntime runtime = resolved.get();
+                provisioner.ensurePullableImageAvailable(runtime.image());
+                return runtime.resourceProfile() != null
+                        ? new DockerWorkerAdapter(dockerClient, runtime.image(), runtime.resourceProfile())
+                        : new DockerWorkerAdapter(dockerClient, runtime.image());
+            }
+        }
+        provisioner.ensureImageAvailable(runner);
+        return new DockerWorkerAdapter(dockerClient, DockerWorkerImageProvisioner.imageTagFor(runner));
     }
 }

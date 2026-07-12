@@ -5,8 +5,10 @@ import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.BuildImageCmd;
 import com.github.dockerjava.api.command.InspectImageCmd;
 import com.github.dockerjava.api.command.InspectImageResponse;
+import com.github.dockerjava.api.command.PullImageCmd;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.BuildResponseItem;
+import com.github.dockerjava.api.model.PullResponseItem;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -143,8 +145,69 @@ class DockerWorkerImageProvisionerTest {
     }
 
     private static void stubImageMissing(DockerClient dockerClient) {
+        stubImageMissingFor(dockerClient, IMAGE_TAG);
+    }
+
+    private static final String EXTERNAL_IMAGE = "myharbor.com/java/jdk21-worker:1.0";
+
+    @Test
+    void doesNothingAndNeverPullsWhenTheExternalImageAlreadyExists() {
+        DockerClient dockerClient = mock(DockerClient.class);
         InspectImageCmd inspectCmd = mock(InspectImageCmd.class);
-        when(dockerClient.inspectImageCmd(IMAGE_TAG)).thenReturn(inspectCmd);
+        when(dockerClient.inspectImageCmd(EXTERNAL_IMAGE)).thenReturn(inspectCmd);
+        when(inspectCmd.exec()).thenReturn(mock(InspectImageResponse.class));
+
+        new DockerWorkerImageProvisioner(dockerClient).ensurePullableImageAvailable(EXTERNAL_IMAGE);
+
+        verify(dockerClient, never()).pullImageCmd(any());
+    }
+
+    @Test
+    void pullsTheImageFromItsRegistryWhenMissing() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubImageMissingFor(dockerClient, EXTERNAL_IMAGE);
+        PullImageCmd pullCmd = stubPullImage(dockerClient, EXTERNAL_IMAGE);
+
+        new DockerWorkerImageProvisioner(dockerClient).ensurePullableImageAvailable(EXTERNAL_IMAGE);
+
+        verify(pullCmd).exec(any());
+    }
+
+    @Test
+    void wrapsAPullFailureInAWorkerImageProvisioningException() {
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubImageMissingFor(dockerClient, EXTERNAL_IMAGE);
+
+        PullImageCmd pullCmd = mock(PullImageCmd.class, RETURNS_SELF);
+        when(dockerClient.pullImageCmd(EXTERNAL_IMAGE)).thenReturn(pullCmd);
+        doAnswer(invocation -> {
+            ResultCallback<PullResponseItem> callback = invocation.getArgument(0);
+            callback.onStart(() -> { });
+            callback.onError(new RuntimeException("manifest unknown"));
+            return callback;
+        }).when(pullCmd).exec(any());
+
+        WorkerImageProvisioningException thrown = assertThrows(WorkerImageProvisioningException.class,
+                () -> new DockerWorkerImageProvisioner(dockerClient).ensurePullableImageAvailable(EXTERNAL_IMAGE));
+
+        assertTrue(thrown.getMessage().contains("manifest unknown"));
+    }
+
+    private static void stubImageMissingFor(DockerClient dockerClient, String image) {
+        InspectImageCmd inspectCmd = mock(InspectImageCmd.class);
+        when(dockerClient.inspectImageCmd(image)).thenReturn(inspectCmd);
         when(inspectCmd.exec()).thenThrow(new NotFoundException("no such image"));
+    }
+
+    private static PullImageCmd stubPullImage(DockerClient dockerClient, String image) {
+        PullImageCmd pullCmd = mock(PullImageCmd.class, RETURNS_SELF);
+        when(dockerClient.pullImageCmd(image)).thenReturn(pullCmd);
+        doAnswer(invocation -> {
+            ResultCallback<PullResponseItem> callback = invocation.getArgument(0);
+            callback.onStart(() -> { });
+            callback.onComplete();
+            return callback;
+        }).when(pullCmd).exec(any());
+        return pullCmd;
     }
 }

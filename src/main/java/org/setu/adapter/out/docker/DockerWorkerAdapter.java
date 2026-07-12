@@ -163,6 +163,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
     private final DockerClient dockerClient;
     private final String workerImage;
     private final Executor executor;
+    private final ResourceProfile explicitCost;
     private final AtomicLong workerSequence = new AtomicLong();
 
     /**
@@ -203,7 +204,31 @@ public final class DockerWorkerAdapter implements WorkerPort {
     }
 
     /**
-     * Creates an adapter with every infrastructure dependency injected.
+     * Creates an adapter using an internally managed executor, with an
+     * explicit per-worker resource cost rather than one derived from the
+     * image's Docker labels.
+     *
+     * @param dockerClient the Docker client used to talk to the daemon
+     * @param workerImage  the image (and tag) each worker container is
+     *                      created from; must already exist on the Docker
+     *                      host, see this class's Javadoc
+     * @param explicitCost the per-worker resource cost to report from {@link
+     *                      #describePerWorkerCost()} and enforce on every
+     *                      created container, in place of inspecting {@code
+     *                      workerImage}'s Docker labels — e.g. as supplied by
+     *                      a worker catalog config file; must not be {@code
+     *                      null}, see the 3-arg constructor if a {@code null}
+     *                      (label-derived) cost is wanted alongside an
+     *                      explicit executor
+     */
+    public DockerWorkerAdapter(DockerClient dockerClient, String workerImage, ResourceProfile explicitCost) {
+        this(dockerClient, workerImage, Executors.newCachedThreadPool(daemonThreadFactory()), explicitCost);
+    }
+
+    /**
+     * Creates an adapter with every infrastructure dependency injected,
+     * deriving per-worker resource cost from {@code workerImage}'s Docker
+     * labels (see {@link #describePerWorkerCost()}).
      *
      * @param dockerClient the Docker client used to talk to the daemon
      * @param workerImage  the image (and tag) each worker container is
@@ -214,9 +239,30 @@ public final class DockerWorkerAdapter implements WorkerPort {
      *                      so that {@link #submit} itself never blocks
      */
     public DockerWorkerAdapter(DockerClient dockerClient, String workerImage, Executor executor) {
+        this(dockerClient, workerImage, executor, null);
+    }
+
+    /**
+     * Creates an adapter with every infrastructure dependency injected,
+     * including an optional explicit per-worker resource cost.
+     *
+     * @param dockerClient the Docker client used to talk to the daemon
+     * @param workerImage  the image (and tag) each worker container is
+     *                      created from; must already exist on the Docker
+     *                      host, see this class's Javadoc
+     * @param executor     runs the asynchronous per-worker container
+     *                      lifecycle (create, start, stream, wait, clean up)
+     *                      so that {@link #submit} itself never blocks
+     * @param explicitCost the per-worker resource cost to use instead of
+     *                      inspecting {@code workerImage}'s Docker labels, or
+     *                      {@code null} to derive it from those labels as
+     *                      before, see {@link #describePerWorkerCost()}
+     */
+    public DockerWorkerAdapter(DockerClient dockerClient, String workerImage, Executor executor, ResourceProfile explicitCost) {
         this.dockerClient = Objects.requireNonNull(dockerClient, "dockerClient must not be null");
         this.workerImage = requireNonBlank(workerImage, "workerImage");
         this.executor = Objects.requireNonNull(executor, "executor must not be null");
+        this.explicitCost = explicitCost;
     }
 
     /**
@@ -266,15 +312,24 @@ public final class DockerWorkerAdapter implements WorkerPort {
     }
 
     /**
-     * Reads {@link #LABEL_CPU_CORES}/{@link #LABEL_MEMORY_MB} off
-     * {@link #workerImage} via {@code docker inspect}, falling back to
-     * {@link #DEFAULT_PER_WORKER_CPU_CORES}/{@link #DEFAULT_PER_WORKER_MEMORY_MB}
-     * for whichever of the two labels is missing or unparseable (including
-     * when the image declares no labels at all). Computed once and cached —
-     * see {@link #perWorkerCostCache}.
+     * If an explicit cost was supplied at construction (see the {@code
+     * explicitCost} constructor parameters), returns it directly without
+     * ever inspecting {@link #workerImage} — e.g. a worker catalog config
+     * file's {@code cpu_cores}/{@code memory} take precedence over whatever
+     * the image itself declares. Otherwise reads {@link #LABEL_CPU_CORES}/
+     * {@link #LABEL_MEMORY_MB} off {@link #workerImage} via {@code docker
+     * inspect}, falling back to {@link #DEFAULT_PER_WORKER_CPU_CORES}/
+     * {@link #DEFAULT_PER_WORKER_MEMORY_MB} for whichever of the two labels
+     * is missing or unparseable (including when the image declares no
+     * labels at all). The label-derived path is computed once and cached —
+     * see {@link #perWorkerCostCache}; an explicit cost is already fixed, so
+     * it is never cached.
      */
     @Override
     public ResourceProfile describePerWorkerCost() {
+        if (explicitCost != null) {
+            return explicitCost;
+        }
         ResourceProfile cached = perWorkerCostCache.get();
         if (cached != null) {
             return cached;

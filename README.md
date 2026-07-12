@@ -50,8 +50,52 @@ java -jar target/build-runner-1.0.0-SNAPSHOT.jar --runner=maven --path=/path/to/
 | `--runner=<runner>` | yes | — | Build tool to run tests with. Currently supported: `maven`. |
 | `--max-workers=<n>` | no | `4` | Maximum number of workers to run in parallel. |
 | `--fail-fast` | no | `false` | Terminate remaining workers as soon as one fails, instead of letting all finish. |
+| `--config=<path>` | no | — | Worker catalog YAML file (see below). Falls back to the `BUILD_RUNNER_CONFIG` environment variable if omitted; if neither is given, the runner's bundled default worker image is used. |
 | `-h`, `--help` | no | | Show help and exit. |
 | `-V`, `--version` | no | | Print version information and exit. |
+
+### Worker catalog config (`--config`)
+
+By default, Build Runner runs tests inside an image it builds and manages itself. If your organization runs its own container registry, needs a specific JDK vendor/version, or wants to tune per-worker CPU/memory, point `--config` (or the `BUILD_RUNNER_CONFIG` environment variable) at a **worker catalog** — a YAML file describing which image and resources to use per `--runner` type:
+
+```yaml
+runners:
+  - type: maven
+    language: java
+    runtimes:
+      - version: "21"
+        image: myharbor.example.com/java/jdk21-worker:1.0
+        cpu_cores: 2
+        memory: 512Mi
+        default: true
+      - version: "17"
+        image: myharbor.example.com/java/jdk17-worker:1.0
+        cpu_cores: 1
+        memory: 256Mi
+
+  - type: go            # reserved for a future runner; harmless to list today
+    language: go
+    runtimes:
+      - version: "1.22"
+        image: myharbor.example.com/go/go1.22-worker:1.0
+        default: true
+```
+
+```bash
+build-runner --path=/workspace/project --runner=maven --config=/etc/build-runner/catalog.yml
+
+# or, so the same command line works unchanged across every project/language an agent drives:
+export BUILD_RUNNER_CONFIG=/etc/build-runner/catalog.yml
+build-runner --path=/workspace/project --runner=maven
+```
+
+**How it's resolved:**
+- One catalog can describe multiple runner types at once — `--runner` selects which `runners[]` entry applies. A catalog entry for a runner type this build has no adapter for yet (e.g. `go` today) is simply ignored, not an error.
+- Within the selected entry, the runtime marked `default: true` is used (or the sole entry, if there's only one — no need to mark it). A catalog file the CLI can't find, or a runner type/runtime it can't resolve unambiguously, fails fast with a configuration error before anything runs.
+- `cpu_cores`/`memory` are each optional, independently of one another; whichever is omitted falls back to the same default this tool otherwise uses. `memory` accepts `Ki`/`Mi`/`Gi`/`Ti` binary quantities or a plain byte count.
+- The image is pulled from its registry using the Docker daemon's own credentials (i.e. whatever `docker login` you've already done on the host) — the catalog file never holds a registry credential itself, and is meant to live outside the project repo rather than be committed to it.
+
+**The image must speak Build Runner's worker contract**, not just be a JDK image: its entrypoint receives one argument per test unit (`org.example.FooTest` or `org.example.FooTest#method`), is expected to run them via Maven against the project mounted at its working directory, and must exit with Maven's own exit code. `src/main/resources/docker/worker/maven/Dockerfile` and `run-tests.sh` are exactly that — build from them (swapping in your own base image or registry) rather than pointing `image:` at a bare `eclipse-temurin`/`openjdk` tag, which has no idea what to do with a test class name.
 
 ### Exit codes
 

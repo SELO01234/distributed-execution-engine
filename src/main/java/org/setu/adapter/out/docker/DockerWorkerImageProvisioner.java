@@ -2,6 +2,7 @@ package org.setu.adapter.out.docker;
 
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.BuildImageResultCallback;
+import com.github.dockerjava.api.command.PullImageResultCallback;
 import com.github.dockerjava.api.exception.NotFoundException;
 
 import java.io.IOException;
@@ -82,6 +83,48 @@ public final class DockerWorkerImageProvisioner {
             buildImage(buildContext, imageTag);
         } finally {
             deleteRecursivelyQuietly(buildContext);
+        }
+    }
+
+    /**
+     * Pulls {@code image} from its registry if it is not already present on
+     * the Docker host; otherwise does nothing. The counterpart to {@link
+     * #ensureImageAvailable(String)} for an externally-supplied image (e.g.
+     * from a worker catalog config file) rather than this project's own
+     * bundled-Dockerfile image: no build context exists for such an image,
+     * so making it available means pulling it, not building it.
+     *
+     * <p>Relies entirely on the Docker daemon's own registry authentication
+     * (e.g. an already-completed {@code docker login} on the host); this
+     * method does not accept or manage credentials itself.
+     *
+     * @param image the fully-qualified image (registry/repo:tag) to ensure
+     *              is present
+     * @throws WorkerImageProvisioningException if the pull fails (image not
+     *                                           found, registry unreachable,
+     *                                           daemon not authenticated,
+     *                                           etc.) or this thread is
+     *                                           interrupted while waiting for
+     *                                           it to complete
+     */
+    public void ensurePullableImageAvailable(String image) {
+        Objects.requireNonNull(image, "image must not be null");
+        if (imageExists(image)) {
+            return;
+        }
+        pullImage(image);
+    }
+
+    private void pullImage(String image) {
+        try {
+            dockerClient.pullImageCmd(image)
+                    .exec(new PullImageResultCallback())
+                    .awaitCompletion();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new WorkerImageProvisioningException("interrupted while pulling worker image '" + image + "'", e);
+        } catch (RuntimeException e) {
+            throw new WorkerImageProvisioningException("failed to pull worker image '" + image + "': " + e.getMessage(), e);
         }
     }
 

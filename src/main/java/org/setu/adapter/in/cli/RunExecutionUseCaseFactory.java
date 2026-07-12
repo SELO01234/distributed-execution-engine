@@ -2,6 +2,7 @@ package org.setu.adapter.in.cli;
 
 import org.setu.core.ports.in.RunExecutionUseCase;
 
+import java.nio.file.Path;
 import java.util.Set;
 
 /**
@@ -22,11 +23,17 @@ public interface RunExecutionUseCaseFactory {
      * Builds (and performs any one-time setup for) the {@link
      * RunExecutionUseCase} for the given, already-validated {@code runner}.
      *
-     * @param runner a value already confirmed to be in {@link
-     *               #supportedRunners()}
+     * @param runner     a value already confirmed to be in {@link
+     *                   #supportedRunners()}
+     * @param configPath the worker catalog config file to resolve this
+     *                   runner's worker image/resources from (see {@code
+     *                   org.setu.adapter.out.config.WorkerCatalogLoader}), or
+     *                   {@code null} if none was supplied — in which case the
+     *                   implementation falls back to its own default
+     *                   behavior (e.g. a bundled worker image)
      * @return the use case to invoke for this runner
      */
-    RunExecutionUseCase create(String runner);
+    RunExecutionUseCase create(String runner, Path configPath);
 
     /**
      * @return the {@code --runner} values this factory can build a use case
