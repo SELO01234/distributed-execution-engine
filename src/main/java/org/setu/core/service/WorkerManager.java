@@ -17,7 +17,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Owns the lifecycle of workers: starting one per batch, monitoring them to
@@ -33,9 +37,33 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class WorkerManager {
 
     private final WorkerPort workerPort;
+    private final Executor terminationExecutor;
 
+    /**
+     * Creates a manager using an internally managed executor to run
+     * {@link WorkerPort.WorkerHandle#terminate()} calls triggered by
+     * {@link #watchForFirstFailure}.
+     *
+     * @param workerPort starts and monitors workers; see {@link WorkerPort}
+     */
     public WorkerManager(WorkerPort workerPort) {
+        this(workerPort, Executors.newCachedThreadPool(daemonThreadFactory()));
+    }
+
+    /**
+     * Creates a manager with every infrastructure dependency injected.
+     *
+     * @param workerPort           starts and monitors workers; see {@link WorkerPort}
+     * @param terminationExecutor  runs the {@link WorkerPort.WorkerHandle#terminate()}
+     *                             calls triggered by a first-failure detection
+     *                             in {@link #watchForFirstFailure}, so that a
+     *                             blocking {@code terminate()} implementation
+     *                             (see that method's Javadoc) never runs on the
+     *                             shared {@link java.util.concurrent.ForkJoinPool#commonPool()}
+     */
+    public WorkerManager(WorkerPort workerPort, Executor terminationExecutor) {
         this.workerPort = Objects.requireNonNull(workerPort, "workerPort must not be null");
+        this.terminationExecutor = Objects.requireNonNull(terminationExecutor, "terminationExecutor must not be null");
     }
 
     /**
@@ -61,7 +89,12 @@ public final class WorkerManager {
      * so nothing keeps running unmonitored, and any batch not yet submitted
      * when that happens is recorded as failed rather than started at all.
      * This guarantees no worker is ever started and then left with no handle
-     * to await or terminate it.
+     * to await or terminate it. When a submission failure has already
+     * triggered this immediate termination, {@link #watchForFirstFailure} is
+     * not additionally registered on those same handles — every one of them
+     * is already being (or has already been) terminated, so watching for a
+     * first failure among them would only rediscover that and terminate them
+     * all over again.
      *
      * @param batches     the batches to run, one worker per batch
      * @param projectPath the root directory of the project under test,
@@ -109,7 +142,7 @@ public final class WorkerManager {
             }
         }
 
-        if (failFast && !startedHandles.isEmpty()) {
+        if (failFast && !startedHandles.isEmpty() && !abortRemainingSubmissions) {
             watchForFirstFailure(startedHandles);
         }
 
@@ -128,7 +161,12 @@ public final class WorkerManager {
      * completed the future) so that a slow or blocking {@link WorkerPort.WorkerHandle#terminate()}
      * implementation — plausible for a real execution technology, e.g. an
      * HTTP round-trip to stop a Docker container — can never stall whatever
-     * thread an adapter uses to signal a worker's completion.
+     * thread an adapter uses to signal a worker's completion. It runs on this
+     * manager's own {@link #terminationExecutor} rather than the implicit
+     * {@link java.util.concurrent.ForkJoinPool#commonPool()} that a bare
+     * {@code whenCompleteAsync} call would use, since {@code terminate()} is
+     * documented as possibly blocking and must never be allowed to starve
+     * that shared, process-wide pool.
      */
     private void watchForFirstFailure(List<WorkerPort.WorkerHandle> handles) {
         AtomicBoolean alreadyAborted = new AtomicBoolean(false);
@@ -140,7 +178,7 @@ public final class WorkerManager {
                             .filter(other -> other != handle)
                             .forEach(WorkerPort.WorkerHandle::terminate);
                 }
-            });
+            }, terminationExecutor);
         }
     }
 
@@ -189,5 +227,19 @@ public final class WorkerManager {
         StringWriter buffer = new StringWriter();
         throwable.printStackTrace(new PrintWriter(buffer));
         return buffer.toString();
+    }
+
+    /**
+     * Names and daemonizes threads backing the default {@link #terminationExecutor}
+     * so a hung or slow {@link WorkerPort.WorkerHandle#terminate()} call never
+     * keeps the JVM alive on its own.
+     */
+    private static ThreadFactory daemonThreadFactory() {
+        AtomicLong threadSequence = new AtomicLong();
+        return runnable -> {
+            Thread thread = new Thread(runnable, "worker-manager-termination-" + threadSequence.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        };
     }
 }

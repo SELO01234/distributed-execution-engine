@@ -182,6 +182,57 @@ class WorkerManagerTest {
         assertTrue(results.stream().allMatch(WorkerResult::isCrashed));
     }
 
+    @Test
+    void doesNotRewatchOrRetermineAlreadyTerminatedHandlesAfterAMidRunSubmissionFailure() {
+        // Two batches are already started (and thus already terminated by the
+        // submission-failure catch block) at the moment a third batch's
+        // submission throws under failFast. This is the exact gap that let
+        // watchForFirstFailure be registered on already-terminated handles:
+        // as soon as one of them completed (having just been terminated),
+        // the first-failure-wins CAS would fire and terminate() the other
+        // already-terminated handle a second time.
+        ExecutionBatch firstBatch = singleUnitBatch("batch-first", "org.example.FirstTest");
+        ExecutionBatch secondBatch = singleUnitBatch("batch-second", "org.example.SecondTest");
+        ExecutionBatch failingSubmitBatch = singleUnitBatch("batch-bad-submit", "org.example.BadSubmitTest");
+
+        CompletableFuture<WorkerResult> firstFuture = new CompletableFuture<>();
+        CompletableFuture<WorkerResult> secondFuture = new CompletableFuture<>();
+        AtomicInteger firstTerminateCalls = new AtomicInteger();
+        AtomicInteger secondTerminateCalls = new AtomicInteger();
+        WorkerId firstWorkerId = new WorkerId("worker-first");
+        WorkerId secondWorkerId = new WorkerId("worker-second");
+
+        WorkerPort port = (batch, projectPath, listener) -> {
+            if (batch.id().equals(firstBatch.id())) {
+                return handleBackedBy(firstWorkerId, batch.id(), firstFuture, () -> {
+                    firstTerminateCalls.incrementAndGet();
+                    firstFuture.complete(WorkerResult.crashed(firstWorkerId, batch.id(), List.of(), Duration.ZERO,
+                            new FailureDetail(null, "terminated early", null)));
+                });
+            }
+            if (batch.id().equals(secondBatch.id())) {
+                return handleBackedBy(secondWorkerId, batch.id(), secondFuture, () -> {
+                    secondTerminateCalls.incrementAndGet();
+                    secondFuture.complete(WorkerResult.crashed(secondWorkerId, batch.id(), List.of(), Duration.ZERO,
+                            new FailureDetail(null, "terminated early", null)));
+                });
+            }
+            throw new IllegalStateException("worker image not found");
+        };
+
+        List<WorkerResult> results = assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
+                new WorkerManager(port).runBatches(
+                        List.of(firstBatch, secondBatch, failingSubmitBatch), Path.of("."), true, event -> { }));
+
+        assertEquals(3, results.size());
+        // Each already-started handle must be terminated exactly once by the
+        // submission-failure catch block, and never a second time by
+        // watchForFirstFailure reacting to that same termination.
+        assertEquals(1, firstTerminateCalls.get());
+        assertEquals(1, secondTerminateCalls.get());
+        assertTrue(results.stream().allMatch(WorkerResult::isCrashed));
+    }
+
     private static void awaitBarrierUninterruptibly(CyclicBarrier barrier) {
         try {
             barrier.await();
