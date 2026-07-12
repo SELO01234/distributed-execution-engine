@@ -2,6 +2,7 @@ package org.setu;
 
 import com.github.dockerjava.api.DockerClient;
 import org.setu.adapter.in.cli.BuildRunnerCommand;
+import org.setu.adapter.in.cli.RunExecutionUseCaseFactory;
 import org.setu.adapter.out.console.ConsoleRenderingAdapter;
 import org.setu.adapter.out.docker.DockerWorkerAdapter;
 import org.setu.adapter.out.docker.DockerWorkerImageProvisioner;
@@ -20,6 +21,7 @@ import org.setu.core.service.scheduling.EvenDistributionStrategy;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Set;
 
 /**
  * The application's composition root.
@@ -37,14 +39,26 @@ import java.io.UncheckedIOException;
  * a future runner means adding its adapters and selecting between them here,
  * not changing the core.
  *
- * <p>{@link BuildRunnerCommand} is given a use-case <em>factory</em> rather
- * than an already-built {@link RunExecutionUseCase}, since which worker image
- * to use isn't known until {@code --runner} is parsed. The factory is where
- * {@link DockerWorkerImageProvisioner} ensures that runner's worker image
- * exists — building it from a bundled Dockerfile on first use — before the
- * {@link DockerWorkerAdapter} that depends on it is even constructed.
+ * <p>{@link BuildRunnerCommand} is given a {@link RunExecutionUseCaseFactory}
+ * rather than an already-built {@link RunExecutionUseCase}, since which
+ * worker image to use isn't known until {@code --runner} is parsed. The
+ * factory is where {@link DockerWorkerImageProvisioner} ensures that
+ * runner's worker image exists — building it from a bundled Dockerfile on
+ * first use — before the {@link DockerWorkerAdapter} that depends on it is
+ * even constructed. The same factory's {@link
+ * RunExecutionUseCaseFactory#supportedRunners()} reports {@link
+ * #SUPPORTED_RUNNERS}, the exact set of runners this composition root wires
+ * up, so {@link BuildRunnerCommand}'s {@code --runner} validation can never
+ * silently drift from what {@link #buildUseCase} actually supports.
  */
 public final class Main {
+
+    /**
+     * Runners this composition root currently wires concrete adapters up
+     * for. CLAUDE.md: "Initially targets Maven + JUnit" — extend this set,
+     * and {@link #buildUseCase}, as future runners are added.
+     */
+    private static final Set<String> SUPPORTED_RUNNERS = Set.of("maven");
 
     private Main() {
     }
@@ -52,7 +66,18 @@ public final class Main {
     public static void main(String[] args) {
         int exitCode;
         try (DockerClient dockerClient = DockerWorkerAdapter.createDefaultDockerClient()) {
-            exitCode = BuildRunnerCommand.run(runner -> buildUseCase(dockerClient, runner), args);
+            RunExecutionUseCaseFactory useCaseFactory = new RunExecutionUseCaseFactory() {
+                @Override
+                public RunExecutionUseCase create(String runner) {
+                    return buildUseCase(dockerClient, runner);
+                }
+
+                @Override
+                public Set<String> supportedRunners() {
+                    return SUPPORTED_RUNNERS;
+                }
+            };
+            exitCode = BuildRunnerCommand.run(useCaseFactory, args);
         } catch (IOException e) {
             throw new UncheckedIOException("failed to close Docker client", e);
         }

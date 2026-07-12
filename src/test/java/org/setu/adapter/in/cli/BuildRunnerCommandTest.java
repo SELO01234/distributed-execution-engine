@@ -13,11 +13,15 @@ import org.setu.core.domain.exception.TestDiscoveryException;
 import org.setu.core.ports.in.RunExecutionUseCase;
 import picocli.CommandLine;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -169,10 +173,10 @@ class BuildRunnerCommandTest {
         useCase.summaryToReturn = successfulSummary();
         List<String> runnersSeen = new ArrayList<>();
 
-        int exitCode = BuildRunnerCommand.run(runner -> {
+        int exitCode = BuildRunnerCommand.run(factory(runner -> {
             runnersSeen.add(runner);
             return useCase;
-        }, "--path=" + path, "--runner=maven");
+        }), "--path=" + path, "--runner=maven");
 
         assertEquals(BuildRunnerCommand.EXIT_SUCCESS, exitCode);
         assertEquals(List.of("maven"), runnersSeen);
@@ -180,15 +184,87 @@ class BuildRunnerCommandTest {
 
     @Test
     void factoryFailureIsMappedToConfigurationErrorWithoutInvokingAnyUseCase(@TempDir Path path) {
-        int exitCode = BuildRunnerCommand.run(runner -> {
+        int exitCode = BuildRunnerCommand.run(factory(runner -> {
             throw new IllegalStateException("failed to build worker image");
-        }, "--path=" + path, "--runner=maven");
+        }), "--path=" + path, "--runner=maven");
 
         assertEquals(BuildRunnerCommand.EXIT_CONFIGURATION_ERROR, exitCode);
     }
 
+    @Test
+    void unsupportedRunnerValidationIsAnchoredToTheFactorysSupportedRunners(@TempDir Path path) {
+        FakeRunExecutionUseCase useCase = new FakeRunExecutionUseCase();
+        useCase.summaryToReturn = successfulSummary();
+        // A factory that only supports "gradle" — proves --runner validation
+        // reads useCaseFactory.supportedRunners() rather than a static set
+        // baked into BuildRunnerCommand, so the two can never silently drift.
+        RunExecutionUseCaseFactory gradleOnly = factory(runner -> useCase, Set.of("gradle"));
+
+        int exitCodeForMaven = BuildRunnerCommand.run(gradleOnly, "--path=" + path, "--runner=maven");
+        int exitCodeForGradle = BuildRunnerCommand.run(gradleOnly, "--path=" + path, "--runner=gradle");
+
+        assertEquals(BuildRunnerCommand.EXIT_CONFIGURATION_ERROR, exitCodeForMaven);
+        assertEquals(BuildRunnerCommand.EXIT_SUCCESS, exitCodeForGradle);
+    }
+
+    @Test
+    void errorMessagesAreWrittenThroughPicoclisInjectedErrWriter(@TempDir Path path) {
+        StringWriter errOutput = new StringWriter();
+        CommandLine commandLine = new CommandLine(new BuildRunnerCommand(factory(runner -> new FakeRunExecutionUseCase())));
+        commandLine.setErr(new PrintWriter(errOutput));
+
+        int exitCode = commandLine.execute("--path=" + path, "--runner=gradle");
+
+        assertEquals(BuildRunnerCommand.EXIT_CONFIGURATION_ERROR, exitCode);
+        String printed = errOutput.toString();
+        assertTrue(printed.contains("build-runner: unsupported --runner 'gradle'"), printed);
+        // Must not double the "build-runner: " prefix, since validate()'s
+        // own message already includes it.
+        assertFalse(printed.contains("build-runner: build-runner: "), printed);
+    }
+
+    @Test
+    void factoryFailureMessageIsWrittenThroughPicoclisInjectedErrWriterWithoutDoublePrefix(@TempDir Path path) {
+        StringWriter errOutput = new StringWriter();
+        CommandLine commandLine = new CommandLine(new BuildRunnerCommand(factory(runner -> {
+            throw new IllegalStateException("failed to build worker image");
+        })));
+        commandLine.setErr(new PrintWriter(errOutput));
+
+        int exitCode = commandLine.execute("--path=" + path, "--runner=maven");
+
+        assertEquals(BuildRunnerCommand.EXIT_CONFIGURATION_ERROR, exitCode);
+        String printed = errOutput.toString();
+        assertTrue(printed.contains("build-runner: could not prepare runner 'maven': failed to build worker image"), printed);
+        assertFalse(printed.contains("build-runner: build-runner: "), printed);
+    }
+
     private static int execute(RunExecutionUseCase useCase, String... args) {
-        return BuildRunnerCommand.run(runner -> useCase, args);
+        return BuildRunnerCommand.run(factory(runner -> useCase), args);
+    }
+
+    /**
+     * Builds a {@link RunExecutionUseCaseFactory} backed by {@code create},
+     * reporting {@code "maven"} as its only supported runner — matching
+     * {@code Main}'s current composition-root wiring — unless overridden via
+     * {@link #factory(Function, Set)}.
+     */
+    private static RunExecutionUseCaseFactory factory(Function<String, RunExecutionUseCase> create) {
+        return factory(create, Set.of("maven"));
+    }
+
+    private static RunExecutionUseCaseFactory factory(Function<String, RunExecutionUseCase> create, Set<String> supportedRunners) {
+        return new RunExecutionUseCaseFactory() {
+            @Override
+            public RunExecutionUseCase create(String runner) {
+                return create.apply(runner);
+            }
+
+            @Override
+            public Set<String> supportedRunners() {
+                return supportedRunners;
+            }
+        };
     }
 
     private static ExecutionSummary successfulSummary() {

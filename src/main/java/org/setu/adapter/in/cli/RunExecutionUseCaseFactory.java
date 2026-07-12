@@ -1,0 +1,39 @@
+package org.setu.adapter.in.cli;
+
+import org.setu.core.ports.in.RunExecutionUseCase;
+
+import java.util.Set;
+
+/**
+ * Builds the {@link RunExecutionUseCase} for a validated {@code --runner}
+ * value, and reports which runner names it knows how to build one for.
+ *
+ * <p>Supplied by the composition root ({@code Main}) to {@link
+ * BuildRunnerCommand}, keeping {@link BuildRunnerCommand}'s argument-level
+ * {@code --runner} validation (see {@link BuildRunnerCommand#validate()})
+ * anchored to the same set of runners the composition root actually wires
+ * up, rather than a separately maintained constant that could silently drift
+ * from it.
+ */
+@FunctionalInterface
+public interface RunExecutionUseCaseFactory {
+
+    /**
+     * Builds (and performs any one-time setup for) the {@link
+     * RunExecutionUseCase} for the given, already-validated {@code runner}.
+     *
+     * @param runner a value already confirmed to be in {@link
+     *               #supportedRunners()}
+     * @return the use case to invoke for this runner
+     */
+    RunExecutionUseCase create(String runner);
+
+    /**
+     * @return the {@code --runner} values this factory can build a use case
+     * for. {@link BuildRunnerCommand} validates {@code --runner} against
+     * this set before ever calling {@link #create(String)}.
+     */
+    default Set<String> supportedRunners() {
+        return Set.of();
+    }
+}

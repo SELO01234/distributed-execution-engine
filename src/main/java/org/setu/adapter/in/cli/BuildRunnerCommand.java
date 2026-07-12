@@ -12,9 +12,7 @@ import picocli.CommandLine.Option;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.function.Function;
 
 /**
  * The CLI input adapter for build-runner, e.g.
@@ -87,6 +85,7 @@ import java.util.function.Function;
 @Command(
         name = "build-runner",
         mixinStandardHelpOptions = true,
+        version = "build-runner 1.0.0-SNAPSHOT",
         description = "Discovers and runs a project's tests in parallel worker containers.",
         exitCodeOnInvalidInput = BuildRunnerCommand.EXIT_CONFIGURATION_ERROR
 )
@@ -115,15 +114,19 @@ public final class BuildRunnerCommand implements Callable<Integer> {
      */
     public static final int EXIT_INTERNAL_ERROR = 3;
 
-    /**
-     * Runners currently supported by build-runner. CLAUDE.md: "Initially
-     * targets Maven + JUnit" — extend this set as future runners are added.
-     */
-    private static final Set<String> SUPPORTED_RUNNERS = Set.of("maven");
-
     private static final int DEFAULT_MAX_PARALLEL_WORKERS = 4;
 
-    private final Function<String, RunExecutionUseCase> useCaseFactory;
+    private final RunExecutionUseCaseFactory useCaseFactory;
+
+    /**
+     * Injected by picocli at parse time; used only by {@link #fail(int,
+     * String)} to reach the {@link CommandLine}'s configured error writer,
+     * so error output can be redirected in tests via {@link
+     * CommandLine#setErr} instead of global {@code System.setErr}
+     * redirection.
+     */
+    @CommandLine.Spec
+    private CommandLine.Model.CommandSpec spec;
 
     @Option(
             names = "--path",
@@ -165,7 +168,7 @@ public final class BuildRunnerCommand implements Callable<Integer> {
      *                       composition root provisioning a Docker worker
      *                       image); must not be {@code null}
      */
-    public BuildRunnerCommand(Function<String, RunExecutionUseCase> useCaseFactory) {
+    public BuildRunnerCommand(RunExecutionUseCaseFactory useCaseFactory) {
         this.useCaseFactory = Objects.requireNonNull(useCaseFactory, "useCaseFactory must not be null");
     }
 
@@ -180,7 +183,7 @@ public final class BuildRunnerCommand implements Callable<Integer> {
      * @param args           the raw process arguments
      * @return the process exit code
      */
-    public static int run(Function<String, RunExecutionUseCase> useCaseFactory, String... args) {
+    public static int run(RunExecutionUseCaseFactory useCaseFactory, String... args) {
         return new CommandLine(new BuildRunnerCommand(useCaseFactory)).execute(args);
     }
 
@@ -199,16 +202,14 @@ public final class BuildRunnerCommand implements Callable<Integer> {
     public Integer call() {
         String validationError = validate();
         if (validationError != null) {
-            System.err.println(validationError);
-            return EXIT_CONFIGURATION_ERROR;
+            return fail(EXIT_CONFIGURATION_ERROR, validationError);
         }
 
         RunExecutionUseCase runExecutionUseCase;
         try {
-            runExecutionUseCase = useCaseFactory.apply(runner);
+            runExecutionUseCase = useCaseFactory.create(runner);
         } catch (RuntimeException e) {
-            System.err.println("build-runner: could not prepare runner '" + runner + "': " + e.getMessage());
-            return EXIT_CONFIGURATION_ERROR;
+            return fail(EXIT_CONFIGURATION_ERROR, "could not prepare runner '" + runner + "': " + e.getMessage());
         }
 
         ExecutionRequest request = new ExecutionRequest(path, maxParallelWorkers, failFast);
@@ -217,14 +218,38 @@ public final class BuildRunnerCommand implements Callable<Integer> {
         try {
             summary = runExecutionUseCase.run(request);
         } catch (ProjectAnalysisException | TestDiscoveryException e) {
-            System.err.println("build-runner: pre-flight failure: " + e.getMessage());
-            return EXIT_CONFIGURATION_ERROR;
+            return fail(EXIT_CONFIGURATION_ERROR, "pre-flight failure: " + e.getMessage());
         } catch (RuntimeException e) {
-            System.err.println("build-runner: internal error: " + e.getMessage());
-            return EXIT_INTERNAL_ERROR;
+            return fail(EXIT_INTERNAL_ERROR, "internal error: " + e.getMessage());
         }
 
         return summary.isSuccessful() ? EXIT_SUCCESS : EXIT_TEST_FAILURE;
+    }
+
+    /**
+     * Prints {@code "build-runner: " + message} to picocli's configured
+     * error writer (see {@link #spec}) and returns {@code exitCode}, so each
+     * error call site in {@link #call()} can be a single {@code return
+     * fail(...)} statement.
+     *
+     * <p>Routing through {@code spec.commandLine().getErr()} rather than
+     * {@code System.err} directly means tests can redirect this output via
+     * {@link CommandLine#setErr} instead of global {@code System.setErr}
+     * redirection.
+     *
+     * @param exitCode the exit code to return, one of the {@code EXIT_*}
+     *                 constants
+     * @param message  the failure detail; if it does not already start with
+     *                 the {@code "build-runner: "} prefix (see {@link
+     *                 #validate()}, which includes it for its own messages),
+     *                 that prefix is added
+     * @return {@code exitCode}, unchanged, for use as {@code return
+     * fail(...)}
+     */
+    private int fail(int exitCode, String message) {
+        String formatted = message.startsWith("build-runner: ") ? message : "build-runner: " + message;
+        spec.commandLine().getErr().println(formatted);
+        return exitCode;
     }
 
     /**
@@ -235,8 +260,9 @@ public final class BuildRunnerCommand implements Callable<Integer> {
         if (path == null || !Files.isDirectory(path)) {
             return "build-runner: --path must be an existing directory: " + path;
         }
-        if (!SUPPORTED_RUNNERS.contains(runner)) {
-            return "build-runner: unsupported --runner '" + runner + "'. Supported runners: " + SUPPORTED_RUNNERS;
+        if (!useCaseFactory.supportedRunners().contains(runner)) {
+            return "build-runner: unsupported --runner '" + runner + "'. Supported runners: "
+                    + useCaseFactory.supportedRunners();
         }
         if (maxParallelWorkers < 1) {
             return "build-runner: --max-workers must be at least 1, was: " + maxParallelWorkers;
