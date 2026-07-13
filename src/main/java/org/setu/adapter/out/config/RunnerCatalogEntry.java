@@ -10,7 +10,8 @@ import java.util.List;
  * or a future {@code go}/{@code cpp}.
  *
  * <p>{@code type} is matched exactly (case-sensitive) against a validated
- * {@code --runner} value by {@link WorkerCatalogLoader#resolveDefault}. A
+ * {@code --runner} value by {@link WorkerCatalogLoader#resolveDefault} and
+ * {@link WorkerCatalogLoader#resolveForJavaVersion}. A
  * catalog may freely describe runner types this build of {@code build-runner}
  * has no adapter for yet — such entries are simply never selected, since
  * {@code --runner} is validated against the composition root's supported set

@@ -7,19 +7,23 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  * One selectable runtime version within a {@link RunnerCatalogEntry}, e.g.
  * Java 21 backed by a specific registry image.
  *
- * <p>{@code version} is descriptive metadata only in the current selection
- * logic — {@link WorkerCatalogLoader#resolveDefault} always picks the entry
- * marked {@link #isDefault}, never by matching {@code version} against a
- * project's detected language version. It is kept in the schema now so a
- * future explicit-version-override flag does not require a schema change.
+ * <p>{@code version} is actively matched against a project's detected
+ * language version by {@link WorkerCatalogLoader#resolveForJavaVersion} — a
+ * runtime whose {@code version} equals the detected value is preferred over
+ * the entry marked {@link #isDefault}. Callers with no detected version (or
+ * using {@link WorkerCatalogLoader#resolveDefault}, which does not accept
+ * one) still ignore {@code version} entirely and always pick the entry
+ * marked {@link #isDefault}.
  *
  * <p>{@code cpuCores}/{@code memory} are independently optional: a catalog
  * author may specify neither (defer entirely to the worker image's own
  * Docker labels), one (the other is filled from {@code DockerWorkerAdapter}'s
  * documented per-worker defaults), or both.
  *
- * @param version   descriptive runtime version label, e.g. {@code "21"};
- *                  reserved for future use, see above
+ * @param version   runtime version label, e.g. {@code "21"}; matched exactly
+ *                  (case-sensitive, no numeric normalization) against a
+ *                  detected Java version by {@link
+ *                  WorkerCatalogLoader#resolveForJavaVersion}, see above
  * @param image     the fully-qualified worker image (registry/repo:tag) to
  *                  run this runtime's workers from; required — a blank or
  *                  missing value on the entry actually selected is a

@@ -24,7 +24,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
-import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -256,6 +255,27 @@ class BuildRunnerCommandTest {
     }
 
     @Test
+    void projectAnalysisExceptionFromTheFactoryIsMappedToConfigurationErrorWithPreFlightFailurePrefix(@TempDir Path path) {
+        StringWriter errOutput = new StringWriter();
+        CommandLine commandLine = new CommandLine(new BuildRunnerCommand(factory(runner -> {
+            throw new ProjectAnalysisException("could not detect project's Java version");
+        })));
+        commandLine.setErr(new PrintWriter(errOutput));
+
+        int exitCode = commandLine.execute("--path=" + path, "--runner=maven");
+
+        assertEquals(BuildRunnerCommand.EXIT_CONFIGURATION_ERROR, exitCode);
+        String printed = errOutput.toString();
+        // Mirrors the exact "pre-flight failure: " prefix and exit code used
+        // when RunExecutionUseCase#run itself throws a ProjectAnalysisException
+        // (see projectAnalysisExceptionIsMappedToConfigurationErrorExitCode),
+        // so callers see an identical outcome regardless of which of the two
+        // call sites in call() actually triggers project analysis.
+        assertTrue(printed.contains("build-runner: pre-flight failure: could not detect project's Java version"), printed);
+        assertFalse(printed.contains("build-runner: build-runner: "), printed);
+    }
+
+    @Test
     void nonExistentConfigPathIsRejectedBeforeTheUseCaseIsInvoked(@TempDir Path path) {
         FakeRunExecutionUseCase useCase = new FakeRunExecutionUseCase();
         Path missingConfig = path.resolve("does-not-exist.yml");
@@ -273,7 +293,7 @@ class BuildRunnerCommandTest {
         Path configFile = Files.createFile(configDir.resolve("catalog.yml"));
         List<Path> configPathsSeen = new ArrayList<>();
 
-        int exitCode = BuildRunnerCommand.run(factory((runner, configPath) -> {
+        int exitCode = BuildRunnerCommand.run(factory((runner, projectPath, configPath) -> {
             configPathsSeen.add(configPath);
             return useCase;
         }, Set.of("maven")), "--path=" + path, "--runner=maven", "--config=" + configFile);
@@ -289,7 +309,7 @@ class BuildRunnerCommandTest {
         List<Path> configPathsSeen = new ArrayList<>();
 
         int exitCode = executeWithEnv(
-                factory((runner, configPath) -> {
+                factory((runner, projectPath, configPath) -> {
                     configPathsSeen.add(configPath);
                     return useCase;
                 }, Set.of("maven")),
@@ -309,7 +329,7 @@ class BuildRunnerCommandTest {
         List<Path> configPathsSeen = new ArrayList<>();
 
         int exitCode = executeWithEnv(
-                factory((runner, configPath) -> {
+                factory((runner, projectPath, configPath) -> {
                     configPathsSeen.add(configPath);
                     return useCase;
                 }, Set.of("maven")),
@@ -329,7 +349,7 @@ class BuildRunnerCommandTest {
         List<Path> configPathsSeen = new ArrayList<>();
 
         int exitCode = executeWithEnv(
-                factory((runner, configPath) -> {
+                factory((runner, projectPath, configPath) -> {
                     configPathsSeen.add(configPath);
                     return useCase;
                 }, Set.of("maven")),
@@ -373,28 +393,30 @@ class BuildRunnerCommandTest {
      * Builds a {@link RunExecutionUseCaseFactory} backed by {@code create},
      * reporting {@code "maven"} as its only supported runner — matching
      * {@code Main}'s current composition-root wiring — unless overridden via
-     * {@link #factory(Function, Set)}. Ignores whatever {@code configPath}
-     * {@link BuildRunnerCommand#call()} resolves; see {@link #factory(BiFunction, Set)}
-     * for tests that need to observe it.
+     * {@link #factory(Function, Set)}. Ignores whatever {@code projectPath}
+     * and {@code configPath} {@link BuildRunnerCommand#call()} resolves; see
+     * {@link #factory(CreateFunction, Set)} for tests that need to observe
+     * either.
      */
     private static RunExecutionUseCaseFactory factory(Function<String, RunExecutionUseCase> create) {
         return factory(create, Set.of("maven"));
     }
 
     private static RunExecutionUseCaseFactory factory(Function<String, RunExecutionUseCase> create, Set<String> supportedRunners) {
-        return factory((runner, configPath) -> create.apply(runner), supportedRunners);
+        return factory((runner, projectPath, configPath) -> create.apply(runner), supportedRunners);
     }
 
     /**
      * Builds a {@link RunExecutionUseCaseFactory} backed by {@code create},
-     * which observes both the validated {@code --runner} and the resolved
-     * config path {@link BuildRunnerCommand#call()} passes through.
+     * which observes the validated {@code --runner}, the already-validated
+     * {@code --path}, and the resolved config path that {@link
+     * BuildRunnerCommand#call()} passes through.
      */
-    private static RunExecutionUseCaseFactory factory(BiFunction<String, Path, RunExecutionUseCase> create, Set<String> supportedRunners) {
+    private static RunExecutionUseCaseFactory factory(CreateFunction create, Set<String> supportedRunners) {
         return new RunExecutionUseCaseFactory() {
             @Override
-            public RunExecutionUseCase create(String runner, Path configPath) {
-                return create.apply(runner, configPath);
+            public RunExecutionUseCase create(String runner, Path projectPath, Path configPath) {
+                return create.apply(runner, projectPath, configPath);
             }
 
             @Override
@@ -402,6 +424,17 @@ class BuildRunnerCommandTest {
                 return supportedRunners;
             }
         };
+    }
+
+    /**
+     * A three-argument stand-in for {@link RunExecutionUseCaseFactory#create},
+     * since {@link java.util.function.BiFunction} only goes up to two
+     * arguments and {@code --runner}, {@code --path}, and the resolved config
+     * path are each independently interesting for tests to observe.
+     */
+    @FunctionalInterface
+    private interface CreateFunction {
+        RunExecutionUseCase apply(String runner, Path projectPath, Path configPath);
     }
 
     private static ExecutionSummary successfulSummary() {

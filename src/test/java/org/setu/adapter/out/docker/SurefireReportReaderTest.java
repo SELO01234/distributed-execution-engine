@@ -19,8 +19,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SurefireReportReaderTest {
 
+    /**
+     * Stands in for a worker's per-worker host temp directory (bind-mounted
+     * over the container's {@code target/} directory) — a plain "reports
+     * root", not a fake project root with its own {@code target/}
+     * subdirectory, matching {@link SurefireReportReader#read}'s contract.
+     */
     @TempDir
-    Path projectPath;
+    Path workerTargetDir;
 
     @Test
     void readsPassedFailedAndSkippedTestcasesFromAReport() throws IOException {
@@ -39,7 +45,7 @@ class SurefireReportReaderTest {
                 </testsuite>
                 """);
 
-        List<TestResult> results = SurefireReportReader.read(projectPath, "com.example.MixedTest").orElseThrow();
+        List<TestResult> results = SurefireReportReader.read(workerTargetDir, "com.example.MixedTest").orElseThrow();
 
         assertEquals(3, results.size());
         TestResult passed = findByMethod(results, "passes");
@@ -64,7 +70,7 @@ class SurefireReportReaderTest {
                 </testsuite>
                 """);
 
-        List<TestResult> results = SurefireReportReader.read(projectPath, "com.example.IdTest").orElseThrow();
+        List<TestResult> results = SurefireReportReader.read(workerTargetDir, "com.example.IdTest").orElseThrow();
 
         assertEquals(new TestUnitId("com.example.IdTest#checksId"), results.get(0).testUnitId());
     }
@@ -80,7 +86,7 @@ class SurefireReportReaderTest {
                 </testsuite>
                 """);
 
-        List<TestResult> results = SurefireReportReader.read(projectPath, "com.example.ErrorTest").orElseThrow();
+        List<TestResult> results = SurefireReportReader.read(workerTargetDir, "com.example.ErrorTest").orElseThrow();
 
         assertEquals(TestOutcome.FAILED, results.get(0).outcome());
         assertEquals("java.lang.IllegalStateException", results.get(0).failureDetail().orElseThrow().type());
@@ -88,24 +94,24 @@ class SurefireReportReaderTest {
 
     @Test
     void returnsEmptyWhenNoReportExistsForTheClass() {
-        Optional<List<TestResult>> result = SurefireReportReader.read(projectPath, "com.example.NeverRan");
+        Optional<List<TestResult>> result = SurefireReportReader.read(workerTargetDir, "com.example.NeverRan");
 
         assertTrue(result.isEmpty());
     }
 
     @Test
     void returnsEmptyForAMalformedReportInsteadOfThrowing() throws IOException {
-        Path reportDir = projectPath.resolve("target/surefire-reports");
+        Path reportDir = workerTargetDir.resolve("surefire-reports");
         Files.createDirectories(reportDir);
         Files.writeString(reportDir.resolve("TEST-com.example.Broken.xml"), "<testsuite><not-closed>");
 
-        Optional<List<TestResult>> result = SurefireReportReader.read(projectPath, "com.example.Broken");
+        Optional<List<TestResult>> result = SurefireReportReader.read(workerTargetDir, "com.example.Broken");
 
         assertFalse(result.isPresent());
     }
 
     private void writeReport(String className, String xml) throws IOException {
-        Path reportDir = projectPath.resolve("target/surefire-reports");
+        Path reportDir = workerTargetDir.resolve("surefire-reports");
         Files.createDirectories(reportDir);
         Files.writeString(reportDir.resolve("TEST-" + className + ".xml"), xml);
     }

@@ -4,6 +4,7 @@ import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.InspectImageResponse;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
+import com.github.dockerjava.api.model.AccessMode;
 import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.ContainerConfig;
 import com.github.dockerjava.api.model.HostConfig;
@@ -25,6 +26,8 @@ import org.setu.core.ports.out.WorkerPort;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -69,17 +72,29 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@link DockerWorkerImageProvisioner}'s job, a composition-root-level
  * concern kept deliberately separate from running containers.
  *
- * <p><b>Project source access.</b> Every container is created with two bind
+ * <p><b>Project source access.</b> Every container is created with three bind
  * mounts from the host: {@code projectPath} (as given to {@link #submit}) at
- * {@value #CONTAINER_PROJECT_DIR}, set as the container's working directory,
- * and {@link #DEFAULT_MAVEN_REPOSITORY_DIR} at {@value #CONTAINER_M2_DIR}, so
- * a warm local Maven cache is reused across runs instead of every container
- * re-downloading its dependencies. The image named by {@link #workerImage}
- * is expected to run whatever it is given on its command line (the batch's
- * {@link TestUnit#qualifiedName()} tokens, see {@link #buildCommand}) against
- * the project mounted at {@value #CONTAINER_PROJECT_DIR}; this adapter itself
- * never inspects the project's build tool or invokes it directly, only the
- * worker image does.
+ * {@value #CONTAINER_PROJECT_DIR}, set as the container's working directory
+ * and mounted <b>read-only</b> since nothing legitimate needs to write
+ * outside {@code target/}; a fresh, per-worker host temp directory at
+ * {@code <CONTAINER_PROJECT_DIR>/target}, mounted read-write so each worker's
+ * Maven build state (compiled classes, annotation-processor output, Surefire
+ * reports, etc.) is completely isolated from every other concurrently-running
+ * worker — see {@link #runWorker} and {@link #createContainer}; and
+ * {@link #DEFAULT_MAVEN_REPOSITORY_DIR} at {@value #CONTAINER_M2_DIR}, so a
+ * warm local Maven cache is reused across runs instead of every container
+ * re-downloading its dependencies. Before this per-worker {@code target/}
+ * isolation existed, every container shared the same host {@code target/}
+ * directory (via a single read-write bind of {@code projectPath}), so two
+ * workers' concurrent {@code mvn test} processes could race on the same build
+ * output — e.g. one worker regenerating {@code target/generated-test-sources}
+ * at the exact moment another worker's {@code testCompile} expected it to
+ * still be there — corrupting otherwise-unrelated workers' results. The image
+ * named by {@link #workerImage} is expected to run whatever it is given on
+ * its command line (the batch's {@link TestUnit#qualifiedName()} tokens, see
+ * {@link #buildCommand}) against the project mounted at
+ * {@value #CONTAINER_PROJECT_DIR}; this adapter itself never inspects the
+ * project's build tool or invokes it directly, only the worker image does.
  *
  * <p><b>Capacity pre-flight.</b> {@link #describeAvailableCapacity()} and
  * {@link #describePerWorkerCost()} let a caller estimate how many workers the
@@ -408,6 +423,16 @@ public final class DockerWorkerAdapter implements WorkerPort {
      * failure mode reachable from here (bad image, unreachable daemon,
      * container crash mid-run) is caught and translated into
      * {@link WorkerResult#crashed}. Executes entirely on {@link #executor}.
+     *
+     * <p>A fresh, per-worker host temp directory backing the container's
+     * {@code target/} bind mount (see this class's Javadoc) is created here —
+     * before {@link #createContainer} is even called, so it is guaranteed to
+     * be tracked and cleaned up even if container creation itself fails
+     * partway through — and deleted, best-effort, once this worker is fully
+     * done, via {@link TempDirectoryCleanup#deleteRecursivelyQuietly}. It must outlive {@link
+     * WorkerBatchResultAssembler#buildResult}, which reads that worker's
+     * Surefire reports from it, so cleanup only happens after that call
+     * (whether it succeeded or the {@code catch} below was taken).
      */
     private WorkerResult runWorker(
             WorkerId workerId, ExecutionBatch batch, Path projectPath, WorkerEventListener listener,
@@ -415,11 +440,13 @@ public final class DockerWorkerAdapter implements WorkerPort {
     ) {
         Instant startedAt = Instant.now();
         String containerId = null;
+        Path workerTargetDir = null;
         String logTail;
         DockerWorkerLogCallback logCallback = null;
         WorkerResult result;
         try {
-            containerId = createContainer(workerId, batch, projectPath);
+            workerTargetDir = createWorkerTargetDir(workerId);
+            containerId = createContainer(workerId, batch, projectPath, workerTargetDir);
             handle.containerCreated(containerId);
 
             dockerClient.startContainerCmd(containerId).exec();
@@ -434,7 +461,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
 
             Duration duration = Duration.between(startedAt, Instant.now());
             result = WorkerBatchResultAssembler.buildResult(
-                    workerId, batch, projectPath, exitCode, duration, logTail, handle.wasTerminationRequested());
+                    workerId, batch, workerTargetDir, exitCode, duration, logTail, handle.wasTerminationRequested());
         } catch (Exception e) {
             Duration duration = Duration.between(startedAt, Instant.now());
             result = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(e));
@@ -446,8 +473,34 @@ public final class DockerWorkerAdapter implements WorkerPort {
             closeQuietly(logCallback);
         }
         cleanupContainer(containerId);
+        TempDirectoryCleanup.deleteRecursivelyQuietly(workerTargetDir);
         WorkerEventListeners.safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), result));
         return result;
+    }
+
+    /**
+     * Creates the fresh, per-worker host directory that backs this worker's
+     * isolated {@code target/} bind mount — see this class's Javadoc and
+     * {@link #createContainer}. Mirrors {@link DockerWorkerImageProvisioner
+     * #extractBuildContext}'s use of {@link Files#createTempDirectory} for
+     * the same reason: a real filesystem directory is required to bind-mount
+     * into the container, and the OS temp directory is a safe, always-writable
+     * place to put it.
+     *
+     * @throws UncheckedIOException if the temp directory could not be
+     *                               created (e.g. the host's temp filesystem
+     *                               is full or unwritable); caught by {@link
+     *                               #runWorker}'s catch-all like every other
+     *                               container-creation failure and reported
+     *                               as a worker crash
+     */
+    private static Path createWorkerTargetDir(WorkerId workerId) {
+        try {
+            return Files.createTempDirectory("build-runner-worker-target-");
+        } catch (IOException e) {
+            throw new UncheckedIOException(
+                    "failed to create a per-worker isolated target directory for worker " + workerId.value(), e);
+        }
     }
 
     /**
@@ -484,19 +537,33 @@ public final class DockerWorkerAdapter implements WorkerPort {
 
     /**
      * Creates (but does not start) the container backing {@code workerId},
-     * bind-mounting {@code projectPath} and the local Maven repository cache
-     * so the worker image's entrypoint has both the project's source and a
-     * warm dependency cache to run against — see this class's Javadoc on
+     * bind-mounting {@code projectPath} (read-only), {@code workerTargetDir}
+     * (read-write, at {@code <CONTAINER_PROJECT_DIR>/target}) and the local
+     * Maven repository cache so the worker image's entrypoint has the
+     * project's source, an isolated place to write its own build state, and
+     * a warm dependency cache to run against — see this class's Javadoc on
      * "Project source access". Also caps the container's CPU and memory to
      * exactly {@link #describePerWorkerCost()}'s values, so a runaway worker
      * cannot consume unbounded host resources and the pre-flight capacity
      * estimate stays true rather than merely advisory.
+     *
+     * @param workerTargetDir this worker's own host temp directory (see
+     *                        {@link #createWorkerTargetDir}), never shared
+     *                        with any other worker, so concurrent {@code mvn
+     *                        test} runs can never race on the same {@code
+     *                        target/} directory
      */
-    private String createContainer(WorkerId workerId, ExecutionBatch batch, Path projectPath) {
+    private String createContainer(WorkerId workerId, ExecutionBatch batch, Path projectPath, Path workerTargetDir) {
         ResourceProfile perWorkerCost = describePerWorkerCost();
         HostConfig hostConfig = HostConfig.newHostConfig()
                 .withBinds(
-                        new Bind(projectPath.toAbsolutePath().normalize().toString(), new Volume(CONTAINER_PROJECT_DIR)),
+                        new Bind(
+                                projectPath.toAbsolutePath().normalize().toString(),
+                                new Volume(CONTAINER_PROJECT_DIR),
+                                AccessMode.ro),
+                        new Bind(
+                                workerTargetDir.toAbsolutePath().normalize().toString(),
+                                new Volume(CONTAINER_PROJECT_DIR + "/target")),
                         new Bind(DEFAULT_MAVEN_REPOSITORY_DIR.toString(), new Volume(CONTAINER_M2_DIR)))
                 .withNanoCPUs(perWorkerCost.cpuCores() * NANO_CPUS_PER_CORE)
                 .withMemory(perWorkerCost.memoryBytes());

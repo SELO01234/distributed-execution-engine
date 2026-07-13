@@ -13,8 +13,10 @@ import java.util.List;
  *
  * <p>A single catalog is expected to be handed to every {@code build-runner}
  * invocation regardless of which project or language it happens to be
- * building — see {@link WorkerCatalogLoader#resolveDefault} for how one
- * {@code --runner} value selects the relevant slice of it. Deserialized
+ * building — see {@link WorkerCatalogLoader#resolveDefault} and {@link
+ * WorkerCatalogLoader#resolveForJavaVersion} for how one {@code --runner}
+ * value (optionally paired with a detected Java version) selects the
+ * relevant slice of it. Deserialized
  * directly from YAML by {@link WorkerCatalogLoader}; annotated explicitly
  * (rather than relying on javac's {@code -parameters} flag, which this
  * project's compiler configuration does not enable) so record binding works

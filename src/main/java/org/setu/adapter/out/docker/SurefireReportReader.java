@@ -30,11 +30,14 @@ import java.util.Optional;
  *
  * <p>Surefire writes this report to the working directory the {@code mvn}
  * process ran in — {@code /workspace/project/target/surefire-reports} inside
- * the container — which, because that directory is a bind mount of the host's
- * {@code projectPath} (see {@link DockerWorkerAdapter}), is transparently
- * readable from the host at {@code <projectPath>/target/surefire-reports}
- * once the container has exited. No Docker-specific file extraction (e.g.
- * {@code docker cp}) is needed.
+ * the container — which is backed by a dedicated, per-worker host temp
+ * directory bind-mounted read-write over the container's {@code target/}
+ * directory (see {@code DockerWorkerAdapter#createContainer}), not the shared
+ * (and now read-only) project source bind mount. That per-worker directory is
+ * still transparently readable from the host once the container exits — the
+ * same conclusion as before this per-worker isolation existed, just for a
+ * different reason — so no Docker-specific file extraction (e.g.
+ * {@code docker cp}) is needed here either.
  */
 final class SurefireReportReader {
 
@@ -42,17 +45,23 @@ final class SurefireReportReader {
     }
 
     /**
-     * @param projectPath the host project root (the same path bind-mounted
-     *                    into the worker container)
-     * @param className   the fully-qualified test class whose report to read
+     * @param workerTargetDir the worker's per-worker host temp directory
+     *                        bind-mounted over the container's {@code
+     *                        target/} directory (the same path passed to
+     *                        {@link WorkerBatchResultAssembler#buildResult}) —
+     *                        not the project root, since Surefire reports
+     *                        live under that worker's own isolated
+     *                        {@code target/}, not the shared project source
+     * @param className       the fully-qualified test class whose report to
+     *                        read
      * @return one {@link TestResult} per {@code <testcase>} found in
      * {@code className}'s report, or empty if no report exists for that class
      * at all (e.g. it never ran because of an earlier compile failure, or the
      * XML could not be parsed) — callers are expected to fall back to a
      * synthesized, class-level result in that case
      */
-    static Optional<List<TestResult>> read(Path projectPath, String className) {
-        Path reportFile = projectPath.resolve("target/surefire-reports/TEST-" + className + ".xml");
+    static Optional<List<TestResult>> read(Path workerTargetDir, String className) {
+        Path reportFile = workerTargetDir.resolve("surefire-reports/TEST-" + className + ".xml");
         if (!Files.isRegularFile(reportFile)) {
             return Optional.empty();
         }

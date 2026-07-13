@@ -23,22 +23,26 @@ public interface RunExecutionUseCaseFactory {
      * Builds (and performs any one-time setup for) the {@link
      * RunExecutionUseCase} for the given, already-validated {@code runner}.
      *
-     * @param runner     a value already confirmed to be in {@link
-     *                   #supportedRunners()}
-     * @param configPath the worker catalog config file to resolve this
-     *                   runner's worker image/resources from (see {@code
-     *                   org.setu.adapter.out.config.WorkerCatalogLoader}), or
-     *                   {@code null} if none was supplied — in which case the
-     *                   implementation falls back to its own default
-     *                   behavior (e.g. a bundled worker image)
+     * @param runner      a value already confirmed to be in {@link
+     *                    #supportedRunners()}
+     * @param projectPath the project root to analyze in order to pick this
+     *                    runner's worker image/runtime (e.g. detecting the
+     *                    project's Java version), already confirmed by the
+     *                    caller to exist and be a directory
+     * @param configPath  the worker catalog config file to resolve this
+     *                    runner's worker image/resources from (see {@code
+     *                    org.setu.adapter.out.config.WorkerCatalogLoader}), or
+     *                    {@code null} if none was supplied — in which case the
+     *                    implementation falls back to its own default
+     *                    behavior (e.g. a bundled worker image)
      * @return the use case to invoke for this runner
      */
-    RunExecutionUseCase create(String runner, Path configPath);
+    RunExecutionUseCase create(String runner, Path projectPath, Path configPath);
 
     /**
      * @return the {@code --runner} values this factory can build a use case
      * for. {@link BuildRunnerCommand} validates {@code --runner} against
-     * this set before ever calling {@link #create(String)}.
+     * this set before ever calling {@link #create(String, Path, Path)}.
      */
     default Set<String> supportedRunners() {
         return Set.of();

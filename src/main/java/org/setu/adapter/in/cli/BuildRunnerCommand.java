@@ -44,11 +44,12 @@ import java.util.function.Function;
  * something the core use case branches on. This class only validates that
  * {@code --runner} names a value build-runner currently supports; once
  * argument-level validation passes, {@link #call()} passes the validated
- * runner to {@link #useCaseFactory}, which the composition root supplies to
- * assemble (and, if needed, provision one-time setup for) the concrete
- * {@link RunExecutionUseCase} for that runner. This keeps adapter selection
- * and any one-time setup work — e.g. building a missing Docker worker image
- * — out of this class entirely.
+ * runner, together with the already-validated {@code --path}, to {@link
+ * #useCaseFactory}, which the composition root supplies to assemble (and, if
+ * needed, provision one-time setup for — e.g. analyzing the project to pick
+ * a worker image/runtime) the concrete {@link RunExecutionUseCase} for that
+ * runner. This keeps adapter selection and any one-time setup work — e.g.
+ * building a missing Docker worker image — out of this class entirely.
  *
  * <p><b>Exit code convention</b> (see the {@code EXIT_*} constants):
  * <ul>
@@ -61,9 +62,11 @@ import java.util.function.Function;
  *   <li>{@value #EXIT_CONFIGURATION_ERROR} — either the CLI arguments
  *       themselves were invalid (missing/non-existent {@code --path}, an
  *       unsupported {@code --runner}, a non-positive {@code --max-workers}),
- *       or {@link RunExecutionUseCase#run} threw a {@link
- *       ProjectAnalysisException}/{@link TestDiscoveryException} pre-flight
- *       failure before any worker started.</li>
+ *       or a {@link ProjectAnalysisException}/{@link TestDiscoveryException}
+ *       pre-flight failure occurred before any worker started — whether
+ *       thrown by {@link #useCaseFactory}'s {@code create} (e.g. while
+ *       analyzing the project to pick a worker image/runtime) or by {@link
+ *       RunExecutionUseCase#run} itself.</li>
  *   <li>{@value #EXIT_INTERNAL_ERROR} — {@link RunExecutionUseCase#run} threw
  *       an unexpected, undocumented {@link RuntimeException}: a tool bug, not
  *       a build outcome.</li>
@@ -103,9 +106,10 @@ public final class BuildRunnerCommand implements Callable<Integer> {
      * Either the CLI arguments failed argument-level validation (including
      * picocli's own parsing, e.g. a missing required option — see {@code
      * exitCodeOnInvalidInput} above, which makes that equivalence explicit
-     * rather than a coincidence of picocli's defaults), or {@link
-     * RunExecutionUseCase#run} threw a pre-flight {@link ProjectAnalysisException}
-     * or {@link TestDiscoveryException}.
+     * rather than a coincidence of picocli's defaults), or a pre-flight
+     * {@link ProjectAnalysisException} or {@link TestDiscoveryException} was
+     * thrown — either by {@link #useCaseFactory}'s {@code create} or by
+     * {@link RunExecutionUseCase#run}.
      */
     public static final int EXIT_CONFIGURATION_ERROR = 2;
 
@@ -244,7 +248,9 @@ public final class BuildRunnerCommand implements Callable<Integer> {
 
         RunExecutionUseCase runExecutionUseCase;
         try {
-            runExecutionUseCase = useCaseFactory.create(runner, effectiveConfigPath());
+            runExecutionUseCase = useCaseFactory.create(runner, path, effectiveConfigPath());
+        } catch (ProjectAnalysisException e) {
+            return fail(EXIT_CONFIGURATION_ERROR, "pre-flight failure: " + e.getMessage());
         } catch (RuntimeException e) {
             return fail(EXIT_CONFIGURATION_ERROR, "could not prepare runner '" + runner + "': " + e.getMessage());
         }

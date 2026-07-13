@@ -92,6 +92,66 @@ public final class WorkerCatalogLoader {
     public Optional<ResolvedRuntime> resolveDefault(
             WorkerCatalog catalog, String runnerType, int defaultCpuCores, long defaultMemoryBytes
     ) {
+        // Selecting with no detected Java version falls straight through to
+        // the same default-selection rules documented above — see
+        // resolveForJavaVersion's own null-detectedJavaVersion branch — so
+        // this is a thin, behavior-preserving delegation rather than a
+        // second copy of the same matching/selection logic.
+        return resolveForJavaVersion(catalog, runnerType, null, defaultCpuCores, defaultMemoryBytes);
+    }
+
+    /**
+     * Selects a runtime for {@code runnerType} within {@code catalog},
+     * preferring one whose {@link RuntimeCatalogEntry#version()} matches a
+     * project's detected language version over the catalog's {@code default}
+     * flag, per the following rules:
+     * <ul>
+     *   <li>no matching {@link RunnerCatalogEntry}, or one with an empty
+     *       {@code runtimes} list — {@link Optional#empty()}, identical to
+     *       {@link #resolveDefault}</li>
+     *   <li>{@code detectedJavaVersion} is non-{@code null} and exactly one
+     *       runtime's {@link RuntimeCatalogEntry#version()} equals it
+     *       (exact string match, no numeric normalization — callers are
+     *       expected to pass an already-normalized plain major-version
+     *       string, e.g. {@code "17"}) — that runtime is selected directly,
+     *       regardless of which runtime (if any) is marked {@code default:
+     *       true}</li>
+     *   <li>{@code detectedJavaVersion} is non-{@code null} and more than one
+     *       runtime declares that same {@code version} — {@link
+     *       WorkerCatalogException} (ambiguous)</li>
+     *   <li>{@code detectedJavaVersion} is {@code null}, or non-{@code null}
+     *       but no runtime declares a matching {@code version} — falls back
+     *       to exactly the same default-selection logic as {@link
+     *       #resolveDefault} (a runtime marked {@code default: true}, or the
+     *       sole runtime if there is only one, else {@link
+     *       WorkerCatalogException})</li>
+     *   <li>the selected runtime has a blank/missing {@code image} — {@link
+     *       WorkerCatalogException}</li>
+     * </ul>
+     * {@code cpuCores}/{@code memory} resolution (including the {@code
+     * defaultCpuCores}/{@code defaultMemoryBytes} fallback) behaves
+     * identically to {@link #resolveDefault}.
+     *
+     * @param catalog             the parsed catalog to select from
+     * @param runnerType          the validated {@code --runner} value to
+     *                            match against each entry's {@link
+     *                            RunnerCatalogEntry#type()}, exact
+     *                            (case-sensitive) match only
+     * @param detectedJavaVersion the project's detected Java major version
+     *                            (e.g. {@code "17"}), or {@code null} if none
+     *                            could be detected
+     * @param defaultCpuCores     the CPU core count to fall back to when a
+     *                            selected runtime supplies {@code memory} but
+     *                            not {@code cpu_cores}
+     * @param defaultMemoryBytes  the memory (in bytes) to fall back to when a
+     *                            selected runtime supplies {@code cpu_cores}
+     *                            but not {@code memory}
+     * @return the resolved image/resources, or empty if the catalog does not
+     * cover {@code runnerType}
+     */
+    public Optional<ResolvedRuntime> resolveForJavaVersion(
+            WorkerCatalog catalog, String runnerType, String detectedJavaVersion, int defaultCpuCores, long defaultMemoryBytes
+    ) {
         Objects.requireNonNull(catalog, "catalog must not be null");
         Objects.requireNonNull(runnerType, "runnerType must not be null");
 
@@ -106,8 +166,27 @@ public final class WorkerCatalogLoader {
             return Optional.empty();
         }
 
-        RuntimeCatalogEntry selected = selectDefault(runnerType, runtimes);
+        RuntimeCatalogEntry selected = selectForJavaVersion(runnerType, runtimes, detectedJavaVersion);
         return Optional.of(toResolvedRuntime(runnerType, selected, defaultCpuCores, defaultMemoryBytes));
+    }
+
+    private RuntimeCatalogEntry selectForJavaVersion(
+            String runnerType, List<RuntimeCatalogEntry> runtimes, String detectedJavaVersion
+    ) {
+        if (detectedJavaVersion != null) {
+            List<RuntimeCatalogEntry> versionMatches = runtimes.stream()
+                    .filter(runtime -> detectedJavaVersion.equals(runtime.version()))
+                    .toList();
+            if (versionMatches.size() > 1) {
+                throw new WorkerCatalogException(
+                        "worker catalog has multiple runtimes declaring version '" + detectedJavaVersion
+                                + "' for runner '" + runnerType + "'");
+            }
+            if (versionMatches.size() == 1) {
+                return versionMatches.get(0);
+            }
+        }
+        return selectDefault(runnerType, runtimes);
     }
 
     private RuntimeCatalogEntry selectDefault(String runnerType, List<RuntimeCatalogEntry> runtimes) {

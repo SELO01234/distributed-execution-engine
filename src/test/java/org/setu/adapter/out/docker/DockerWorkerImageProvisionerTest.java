@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -35,7 +36,18 @@ import static org.mockito.Mockito.when;
  */
 class DockerWorkerImageProvisionerTest {
 
-    private static final String IMAGE_TAG = "build-runner/worker:maven";
+    private static final String IMAGE_TAG = "build-runner/worker:maven-21";
+
+    @Test
+    void imageTagForIncludesTheJavaVersion() {
+        assertEquals("build-runner/worker:maven-17", DockerWorkerImageProvisioner.imageTagFor("maven", "17"));
+    }
+
+    @Test
+    void imageTagForUsesTheDefaultJavaVersionConstantWhenAskedFor() {
+        assertEquals("build-runner/worker:maven-21",
+                DockerWorkerImageProvisioner.imageTagFor("maven", DockerWorkerImageProvisioner.DEFAULT_JAVA_VERSION));
+    }
 
     @Test
     void doesNothingWhenTheImageAlreadyExists() {
@@ -44,7 +56,7 @@ class DockerWorkerImageProvisionerTest {
         when(dockerClient.inspectImageCmd(IMAGE_TAG)).thenReturn(inspectCmd);
         when(inspectCmd.exec()).thenReturn(mock(InspectImageResponse.class));
 
-        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven");
+        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven", "21");
 
         verify(dockerClient, never()).buildImageCmd(any(File.class));
     }
@@ -73,12 +85,35 @@ class DockerWorkerImageProvisionerTest {
             return callback;
         }).when(buildCmd).exec(any());
 
-        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven");
+        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven", "21");
 
         verify(buildCmd).withTags(Set.of(IMAGE_TAG));
+        verify(buildCmd).withBuildArg("JAVA_VERSION", "21");
         assertTrue(buildContextHadBundledFiles.get(),
                 "Dockerfile and run-tests.sh should have been extracted into the build context before the build");
         assertFalse(buildContextCaptor.getValue().exists(), "temp build context should be deleted after the build");
+    }
+
+    @Test
+    void buildsTheImageForANonDefaultJavaVersionAndPassesItAsABuildArg() {
+        String imageTag = "build-runner/worker:maven-17";
+        DockerClient dockerClient = mock(DockerClient.class);
+        stubImageMissingFor(dockerClient, imageTag);
+
+        BuildImageCmd buildCmd = mock(BuildImageCmd.class, RETURNS_SELF);
+        when(dockerClient.buildImageCmd(any(File.class))).thenReturn(buildCmd);
+        doAnswer(invocation -> {
+            ResultCallback<BuildResponseItem> callback = invocation.getArgument(0);
+            callback.onStart(() -> { });
+            callback.onNext(buildSuccessItem());
+            callback.onComplete();
+            return callback;
+        }).when(buildCmd).exec(any());
+
+        new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven", "17");
+
+        verify(buildCmd).withTags(Set.of(imageTag));
+        verify(buildCmd).withBuildArg("JAVA_VERSION", "17");
     }
 
     @Test
@@ -96,7 +131,7 @@ class DockerWorkerImageProvisionerTest {
         }).when(buildCmd).exec(any());
 
         WorkerImageProvisioningException thrown = assertThrows(WorkerImageProvisioningException.class,
-                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven"));
+                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven", "21"));
 
         assertTrue(thrown.getMessage().contains("no space left on device"));
     }
@@ -126,7 +161,7 @@ class DockerWorkerImageProvisionerTest {
         }).when(buildCmd).exec(any());
 
         assertThrows(WorkerImageProvisioningException.class,
-                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven"));
+                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("maven", "21"));
     }
 
     private static BuildResponseItem buildSuccessItem() throws IOException {
@@ -137,11 +172,11 @@ class DockerWorkerImageProvisionerTest {
     void throwsForARunnerWithNoBundledBuildContext() {
         DockerClient dockerClient = mock(DockerClient.class);
         InspectImageCmd inspectCmd = mock(InspectImageCmd.class);
-        when(dockerClient.inspectImageCmd("build-runner/worker:gradle")).thenReturn(inspectCmd);
+        when(dockerClient.inspectImageCmd("build-runner/worker:gradle-21")).thenReturn(inspectCmd);
         when(inspectCmd.exec()).thenThrow(new NotFoundException("no such image"));
 
         assertThrows(WorkerImageProvisioningException.class,
-                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("gradle"));
+                () -> new DockerWorkerImageProvisioner(dockerClient).ensureImageAvailable("gradle", "21"));
     }
 
     private static void stubImageMissing(DockerClient dockerClient) {

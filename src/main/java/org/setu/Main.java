@@ -10,6 +10,7 @@ import org.setu.adapter.out.docker.DockerWorkerAdapter;
 import org.setu.adapter.out.docker.DockerWorkerImageProvisioner;
 import org.setu.adapter.out.maven.MavenProjectAnalysisAdapter;
 import org.setu.adapter.out.maven.MavenTestDiscoveryAdapter;
+import org.setu.core.domain.ProjectMetadata;
 import org.setu.core.ports.in.RunExecutionUseCase;
 import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
@@ -45,11 +46,18 @@ import java.util.Set;
  *
  * <p>{@link BuildRunnerCommand} is given a {@link RunExecutionUseCaseFactory}
  * rather than an already-built {@link RunExecutionUseCase}, since which
- * worker image to use isn't known until {@code --runner} is parsed. The
- * factory is where {@link DockerWorkerImageProvisioner} ensures that
- * runner's worker image exists — building it from a bundled Dockerfile on
- * first use — before the {@link DockerWorkerAdapter} that depends on it is
- * even constructed. The same factory's {@link
+ * worker image to use isn't known until {@code --runner} is parsed — nor,
+ * for picking the right Java version, until the project at {@code --path}
+ * has been analyzed. {@link #buildUseCase} analyzes the project first (fast,
+ * local, and fails the whole invocation fast if the project is invalid,
+ * before any Docker work happens), then uses its detected Java version (if
+ * any) to steer {@link #resolveWorkerPort} — matching a worker-catalog
+ * runtime by version if {@code --config} was given, or selecting which
+ * Java-version build of the bundled image to use otherwise. The {@link
+ * DockerWorkerImageProvisioner} ensures that runner/version pair's worker
+ * image exists — building it from a bundled Dockerfile on first use, or
+ * pulling an externally-supplied one — before the {@link DockerWorkerAdapter}
+ * that depends on it is even constructed. The same factory's {@link
  * RunExecutionUseCaseFactory#supportedRunners()} reports {@link
  * #SUPPORTED_RUNNERS}, the exact set of runners this composition root wires
  * up, so {@link BuildRunnerCommand}'s {@code --runner} validation can never
@@ -64,6 +72,13 @@ public final class Main {
      */
     private static final Set<String> SUPPORTED_RUNNERS = Set.of("maven");
 
+    /**
+     * Key {@link MavenProjectAnalysisAdapter} stores a project's detected
+     * Java major version under within {@link ProjectMetadata#attributes()},
+     * e.g. {@code "17"}; absent if none could be detected.
+     */
+    private static final String JAVA_VERSION_ATTRIBUTE = "javaVersion";
+
     private Main() {
     }
 
@@ -72,8 +87,8 @@ public final class Main {
         try (DockerClient dockerClient = DockerWorkerAdapter.createDefaultDockerClient()) {
             RunExecutionUseCaseFactory useCaseFactory = new RunExecutionUseCaseFactory() {
                 @Override
-                public RunExecutionUseCase create(String runner, Path configPath) {
-                    return buildUseCase(dockerClient, runner, configPath);
+                public RunExecutionUseCase create(String runner, Path projectPath, Path configPath) {
+                    return buildUseCase(dockerClient, runner, projectPath, configPath);
                 }
 
                 @Override
@@ -89,22 +104,42 @@ public final class Main {
     }
 
     /**
-     * Ensures {@code runner}'s worker image is available, then assembles the
-     * concrete output adapters and core services into a single
+     * Analyzes the project at {@code projectPath}, ensures {@code runner}'s
+     * worker image is available for its detected Java version, then
+     * assembles the concrete output adapters and core services into a single
      * {@link RunExecutionUseCase}, mirroring the dependency graph documented
      * in CLAUDE.md's "High-Level Architecture" diagram.
      *
-     * @param configPath a worker catalog config file to resolve {@code
-     *                   runner}'s worker image/resources from (see {@link
-     *                   #resolveWorkerPort}), or {@code null} to use this
-     *                   runner's bundled default image, unchanged from
-     *                   before this parameter existed
+     * <p>The {@link ProjectAnalysisPort#analyze} call here is deliberately
+     * separate from — and happens before — the one {@link ExecutionOrchestrator}
+     * performs later as part of the actual run: a local {@code pom.xml} parse
+     * is cheap and side-effect-free, and calling it twice keeps this
+     * composition-root concern (which image to use) decoupled from the core
+     * execution flow's own use of project metadata, without having to thread
+     * a pre-computed {@link ProjectMetadata} through {@link
+     * ExecutionOrchestrator}'s constructor.
+     *
+     * @param projectPath the project to analyze; must already be confirmed
+     *                    to exist by the caller (see {@link
+     *                    RunExecutionUseCaseFactory#create})
+     * @param configPath  a worker catalog config file to resolve {@code
+     *                    runner}'s worker image/resources from (see {@link
+     *                    #resolveWorkerPort}), or {@code null} to use this
+     *                    runner's bundled default image
+     * @throws org.setu.core.domain.exception.ProjectAnalysisException if
+     *                    {@code projectPath} is not a valid Maven project
      */
-    private static RunExecutionUseCase buildUseCase(DockerClient dockerClient, String runner, Path configPath) {
+    private static RunExecutionUseCase buildUseCase(
+            DockerClient dockerClient, String runner, Path projectPath, Path configPath
+    ) {
         DockerWorkerImageProvisioner provisioner = new DockerWorkerImageProvisioner(dockerClient);
-        WorkerPort workerPort = resolveWorkerPort(dockerClient, provisioner, runner, configPath);
 
         ProjectAnalysisPort projectAnalysisPort = new MavenProjectAnalysisAdapter();
+        ProjectMetadata projectMetadata = projectAnalysisPort.analyze(projectPath);
+        String detectedJavaVersion = projectMetadata.attributes().get(JAVA_VERSION_ATTRIBUTE);
+
+        WorkerPort workerPort = resolveWorkerPort(dockerClient, provisioner, runner, detectedJavaVersion, configPath);
+
         TestDiscoveryPort testDiscoveryPort = new MavenTestDiscoveryAdapter();
         ReportingPort reportingPort = new ConsoleRenderingAdapter();
 
@@ -126,24 +161,32 @@ public final class Main {
      * Resolves which worker image (and, optionally, explicit resource cost)
      * to run {@code runner}'s workers from.
      *
-     * <p>If {@code configPath} is given and its catalog has a default
-     * runtime for {@code runner}, that entry's image is pulled from its
-     * registry (rather than built from a bundled Dockerfile — no build
-     * context exists for an externally-supplied image) and used, with an
-     * explicit {@link org.setu.core.domain.ResourceProfile} if the entry
+     * <p>If {@code configPath} is given and its catalog covers {@code
+     * runner}, {@link WorkerCatalogLoader#resolveForJavaVersion} selects a
+     * runtime whose declared {@code version} matches {@code
+     * detectedJavaVersion} in preference to the catalog's {@code default}
+     * flag, falling back to the catalog's marked default when nothing
+     * matches (or no version was detected) — that entry's image is pulled
+     * from its registry (rather than built from a bundled Dockerfile — no
+     * build context exists for an externally-supplied image) and used, with
+     * an explicit {@link org.setu.core.domain.ResourceProfile} if the entry
      * declared one. Otherwise (no config, or the catalog doesn't cover this
-     * runner) falls back to exactly today's behavior: the bundled worker
-     * image, built on first use, with cost derived from its Docker labels.
+     * runner) falls back to the bundled worker image, built for {@code
+     * detectedJavaVersion} (or {@link DockerWorkerImageProvisioner#DEFAULT_JAVA_VERSION}
+     * if none was detected) on first use, with cost derived from its Docker
+     * labels.
      */
     private static WorkerPort resolveWorkerPort(
-            DockerClient dockerClient, DockerWorkerImageProvisioner provisioner, String runner, Path configPath
+            DockerClient dockerClient, DockerWorkerImageProvisioner provisioner, String runner,
+            String detectedJavaVersion, Path configPath
     ) {
         if (configPath != null) {
             WorkerCatalogLoader catalogLoader = new WorkerCatalogLoader();
             WorkerCatalog catalog = catalogLoader.load(configPath);
-            Optional<WorkerCatalogLoader.ResolvedRuntime> resolved = catalogLoader.resolveDefault(
+            Optional<WorkerCatalogLoader.ResolvedRuntime> resolved = catalogLoader.resolveForJavaVersion(
                     catalog,
                     runner,
+                    detectedJavaVersion,
                     DockerWorkerAdapter.DEFAULT_PER_WORKER_CPU_CORES,
                     DockerWorkerAdapter.DEFAULT_PER_WORKER_MEMORY_MB * 1024L * 1024L);
             if (resolved.isPresent()) {
@@ -154,7 +197,10 @@ public final class Main {
                         : new DockerWorkerAdapter(dockerClient, runtime.image());
             }
         }
-        provisioner.ensureImageAvailable(runner);
-        return new DockerWorkerAdapter(dockerClient, DockerWorkerImageProvisioner.imageTagFor(runner));
+        String javaVersion = detectedJavaVersion != null
+                ? detectedJavaVersion
+                : DockerWorkerImageProvisioner.DEFAULT_JAVA_VERSION;
+        provisioner.ensureImageAvailable(runner, javaVersion);
+        return new DockerWorkerAdapter(dockerClient, DockerWorkerImageProvisioner.imageTagFor(runner, javaVersion));
     }
 }

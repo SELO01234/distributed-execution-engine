@@ -99,6 +99,161 @@ class MavenProjectAnalysisAdapterTest {
     }
 
     @Test
+    void detectsJavaVersionFromMavenCompilerReleaseProperty(@TempDir Path projectRoot) throws IOException {
+        writePom(projectRoot, """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>demo-app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <maven.compiler.release>17</maven.compiler.release>
+                    </properties>
+                </project>
+                """);
+
+        ProjectMetadata metadata = adapter.analyze(projectRoot);
+
+        assertEquals("17", metadata.attributes().get("javaVersion"));
+    }
+
+    @Test
+    void resolvesCompilerPluginReleasePlaceholderAgainstMavenCompilerReleaseProperty(@TempDir Path projectRoot)
+            throws IOException {
+        writePom(projectRoot, """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>demo-app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <maven.compiler.release>21</maven.compiler.release>
+                    </properties>
+                    <build>
+                        <plugins>
+                            <plugin>
+                                <groupId>org.apache.maven.plugins</groupId>
+                                <artifactId>maven-compiler-plugin</artifactId>
+                                <configuration>
+                                    <release>${maven.compiler.release}</release>
+                                </configuration>
+                            </plugin>
+                        </plugins>
+                    </build>
+                </project>
+                """);
+
+        ProjectMetadata metadata = adapter.analyze(projectRoot);
+
+        assertEquals("21", metadata.attributes().get("javaVersion"));
+    }
+
+    @Test
+    void compilerPluginLiteralReleaseTakesPrecedenceOverMavenCompilerReleaseProperty(@TempDir Path projectRoot)
+            throws IOException {
+        writePom(projectRoot, """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>demo-app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <maven.compiler.release>21</maven.compiler.release>
+                    </properties>
+                    <build>
+                        <plugins>
+                            <plugin>
+                                <groupId>org.apache.maven.plugins</groupId>
+                                <artifactId>maven-compiler-plugin</artifactId>
+                                <configuration>
+                                    <release>17</release>
+                                </configuration>
+                            </plugin>
+                        </plugins>
+                    </build>
+                </project>
+                """);
+
+        ProjectMetadata metadata = adapter.analyze(projectRoot);
+
+        assertEquals("17", metadata.attributes().get("javaVersion"));
+    }
+
+    @Test
+    void normalizesLegacyOneDotEightStyleMavenCompilerSourceProperty(@TempDir Path projectRoot) throws IOException {
+        writePom(projectRoot, """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>demo-app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <maven.compiler.source>1.8</maven.compiler.source>
+                    </properties>
+                </project>
+                """);
+
+        ProjectMetadata metadata = adapter.analyze(projectRoot);
+
+        assertEquals("8", metadata.attributes().get("javaVersion"));
+    }
+
+    @Test
+    void detectsJavaVersionFromSpringBootStyleJavaVersionProperty(@TempDir Path projectRoot) throws IOException {
+        writePom(projectRoot, """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>demo-app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <java.version>11</java.version>
+                    </properties>
+                </project>
+                """);
+
+        ProjectMetadata metadata = adapter.analyze(projectRoot);
+
+        assertEquals("11", metadata.attributes().get("javaVersion"));
+    }
+
+    @Test
+    void omitsJavaVersionAttributeWhenNoneOfTheKnownSourcesArePresent(@TempDir Path projectRoot) throws IOException {
+        writePom(projectRoot, """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>demo-app</artifactId>
+                    <version>1.0.0</version>
+                </project>
+                """);
+
+        ProjectMetadata metadata = adapter.analyze(projectRoot);
+
+        assertFalse(metadata.attributes().containsKey("javaVersion"));
+    }
+
+    @Test
+    void omitsJavaVersionAttributeRatherThanStoringAnUnparseableRawValue(@TempDir Path projectRoot)
+            throws IOException {
+        writePom(projectRoot, """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>demo-app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <maven.compiler.release>not-a-version</maven.compiler.release>
+                    </properties>
+                </project>
+                """);
+
+        ProjectMetadata metadata = adapter.analyze(projectRoot);
+
+        assertFalse(metadata.attributes().containsKey("javaVersion"));
+    }
+
+    @Test
     void throwsWhenRootElementIsNotProject(@TempDir Path projectRoot) throws IOException {
         writePom(projectRoot, """
                 <settings>

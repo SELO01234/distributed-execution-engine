@@ -14,6 +14,7 @@ import com.github.dockerjava.api.command.StopContainerCmd;
 import com.github.dockerjava.api.command.WaitContainerCmd;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
 import com.github.dockerjava.api.exception.NotFoundException;
+import com.github.dockerjava.api.model.AccessMode;
 import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.ContainerConfig;
 import com.github.dockerjava.api.model.Frame;
@@ -22,7 +23,6 @@ import com.github.dockerjava.api.model.Info;
 import com.github.dockerjava.api.model.StreamType;
 import com.github.dockerjava.api.model.WaitResponse;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.setu.core.domain.BatchId;
 import org.setu.core.domain.ExecutionBatch;
@@ -36,6 +36,7 @@ import org.setu.core.domain.event.WorkerEvent;
 import org.setu.core.ports.out.WorkerPort;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -45,6 +46,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -111,12 +113,72 @@ class DockerWorkerAdapterTest {
         ArgumentCaptor<HostConfig> hostConfigCaptor = ArgumentCaptor.forClass(HostConfig.class);
         verify(createCmd).withHostConfig(hostConfigCaptor.capture());
         List<Bind> binds = List.of(hostConfigCaptor.getValue().getBinds());
-        assertTrue(binds.stream().anyMatch(bind ->
-                bind.getPath().equals(PROJECT_PATH.toString())
-                        && bind.getVolume().getPath().equals(DockerWorkerAdapter.CONTAINER_PROJECT_DIR)));
+
+        Bind sourceBind = bindMountedAt(binds, DockerWorkerAdapter.CONTAINER_PROJECT_DIR);
+        assertEquals(PROJECT_PATH.toString(), sourceBind.getPath());
+        assertEquals(AccessMode.ro, sourceBind.getAccessMode(),
+                "the project source bind mount must be read-only — nothing legitimate writes outside target/");
+
+        Bind targetBind = bindMountedAt(binds, DockerWorkerAdapter.CONTAINER_PROJECT_DIR + "/target");
+        assertTrue(targetBind.getPath().contains("build-runner-worker-target-"),
+                "the target/ bind should point at this worker's own dedicated temp directory");
+        assertFalse(Files.exists(Path.of(targetBind.getPath())),
+                "the per-worker target directory must be deleted once the worker has finished");
+
         assertTrue(binds.stream().anyMatch(bind ->
                 bind.getPath().equals(DockerWorkerAdapter.DEFAULT_MAVEN_REPOSITORY_DIR.toString())
                         && bind.getVolume().getPath().equals(DockerWorkerAdapter.CONTAINER_M2_DIR)));
+    }
+
+    @Test
+    void perWorkerTargetDirectoryIsARealWritableDirectoryWhileTheContainerIsBeingCreated() throws Exception {
+        DockerClient dockerClient = mock(DockerClient.class);
+        ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");
+        Path[] workerTargetDirAtCreationTime = new Path[1];
+
+        CreateContainerCmd createCmd = stubCreateContainer(dockerClient, CONTAINER_ID, hostConfig -> {
+            Path targetDir = Path.of(bindMountedAt(
+                    List.of(hostConfig.getBinds()), DockerWorkerAdapter.CONTAINER_PROJECT_DIR + "/target").getPath());
+            workerTargetDirAtCreationTime[0] = targetDir;
+            assertTrue(Files.isDirectory(targetDir), "worker target dir must already exist when the container is created");
+            assertTrue(Files.isWritable(targetDir), "worker target dir must be writable when the container is created");
+        });
+        stubStartContainer(dockerClient, CONTAINER_ID);
+        stubLogStream(dockerClient, CONTAINER_ID);
+        stubWaitContainer(dockerClient, CONTAINER_ID, 0);
+        stubRemoveContainer(dockerClient, CONTAINER_ID);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
+        handle.result().get(5, TimeUnit.SECONDS);
+
+        verify(createCmd).exec();
+        assertFalse(Files.exists(workerTargetDirAtCreationTime[0]),
+                "worker target dir must be deleted again once the worker has finished");
+    }
+
+    @Test
+    void perWorkerTargetDirectoryIsCleanedUpEvenWhenContainerCreationFails() throws Exception {
+        DockerClient dockerClient = mock(DockerClient.class);
+        ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");
+
+        stubInspectImage(dockerClient, Map.of());
+        CreateContainerCmd createCmd = mock(CreateContainerCmd.class, RETURNS_SELF);
+        when(dockerClient.createContainerCmd(anyString())).thenReturn(createCmd);
+        ArgumentCaptor<HostConfig> hostConfigCaptor = ArgumentCaptor.forClass(HostConfig.class);
+        when(createCmd.withHostConfig(hostConfigCaptor.capture())).thenReturn(createCmd);
+        when(createCmd.exec()).thenThrow(new NotFoundException("no such image: build-runner/worker:test"));
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
+        WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
+
+        assertTrue(result.isCrashed());
+        Path workerTargetDir = Path.of(bindMountedAt(
+                List.of(hostConfigCaptor.getValue().getBinds()), DockerWorkerAdapter.CONTAINER_PROJECT_DIR + "/target")
+                .getPath());
+        assertFalse(Files.exists(workerTargetDir),
+                "the per-worker target directory must not leak even when createContainerCmd(...).exec() itself fails");
     }
 
     @Test
@@ -145,29 +207,37 @@ class DockerWorkerAdapterTest {
     }
 
     @Test
-    void realSurefireReportsOverrideTheExitCodeSynthesisSoAPassingClassStaysPassedEvenWhenAnotherClassInTheBatchFails(
-            @TempDir Path projectPath
-    ) throws Exception {
+    void realSurefireReportsOverrideTheExitCodeSynthesisSoAPassingClassStaysPassedEvenWhenAnotherClassInTheBatchFails()
+            throws Exception {
         ExecutionBatch batch = new ExecutionBatch(new BatchId("batch-multi"), List.of(
                 TestUnit.ofClass(new TestUnitId("com.example.GoodTest"), "com.example.GoodTest"),
                 TestUnit.ofClass(new TestUnitId("com.example.BadTest"), "com.example.BadTest")));
-        writeSurefireReport(projectPath, "com.example.GoodTest", """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <testsuite name="com.example.GoodTest" tests="1" failures="0" errors="0" skipped="0" time="0.01">
-                    <testcase name="passes" classname="com.example.GoodTest" time="0.01"/>
-                </testsuite>
-                """);
-        writeSurefireReport(projectPath, "com.example.BadTest", """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <testsuite name="com.example.BadTest" tests="1" failures="1" errors="0" skipped="0" time="0.02">
-                    <testcase name="fails" classname="com.example.BadTest" time="0.02">
-                        <failure message="boom" type="org.opentest4j.AssertionFailedError">boom</failure>
-                    </testcase>
-                </testsuite>
-                """);
 
         DockerClient dockerClient = mock(DockerClient.class);
-        stubCreateContainer(dockerClient, CONTAINER_ID);
+        // The container is never actually run in this test (DockerClient is
+        // mocked), so the Surefire reports a real "mvn test" would have
+        // written into the per-worker target directory are written here
+        // instead, into that same real (but otherwise empty) temp directory,
+        // as soon as its path is known — see stubCreateContainer's
+        // onHostConfigKnown hook.
+        stubCreateContainer(dockerClient, CONTAINER_ID, hostConfig -> {
+            Path workerTargetDir = Path.of(bindMountedAt(
+                    List.of(hostConfig.getBinds()), DockerWorkerAdapter.CONTAINER_PROJECT_DIR + "/target").getPath());
+            writeSurefireReportQuietly(workerTargetDir, "com.example.GoodTest", """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <testsuite name="com.example.GoodTest" tests="1" failures="0" errors="0" skipped="0" time="0.01">
+                        <testcase name="passes" classname="com.example.GoodTest" time="0.01"/>
+                    </testsuite>
+                    """);
+            writeSurefireReportQuietly(workerTargetDir, "com.example.BadTest", """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <testsuite name="com.example.BadTest" tests="1" failures="1" errors="0" skipped="0" time="0.02">
+                        <testcase name="fails" classname="com.example.BadTest" time="0.02">
+                            <failure message="boom" type="org.opentest4j.AssertionFailedError">boom</failure>
+                        </testcase>
+                    </testsuite>
+                    """);
+        });
         stubStartContainer(dockerClient, CONTAINER_ID);
         stubLogStream(dockerClient, CONTAINER_ID);
         // --fail-at-end makes the overall Maven exit code non-zero because
@@ -176,7 +246,7 @@ class DockerWorkerAdapterTest {
         stubRemoveContainer(dockerClient, CONTAINER_ID);
 
         DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
-        WorkerPort.WorkerHandle handle = adapter.submit(batch, projectPath, event -> { });
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
         WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
 
         assertFalse(result.isCrashed());
@@ -196,9 +266,10 @@ class DockerWorkerAdapterTest {
     }
 
     @Test
-    void fallsBackToClassLevelSynthesisWhenNoSurefireReportExistsForAUnit(@TempDir Path projectPath) throws Exception {
-        // projectPath has no target/surefire-reports at all, simulating a
-        // compile failure that prevented Surefire from ever running.
+    void fallsBackToClassLevelSynthesisWhenNoSurefireReportExistsForAUnit() throws Exception {
+        // The worker's per-worker target directory has no surefire-reports
+        // at all, simulating a compile failure that prevented Surefire from
+        // ever running.
         ExecutionBatch batch = singleUnitBatch("batch-a", "com.example.NeverCompiledTest");
 
         DockerClient dockerClient = mock(DockerClient.class);
@@ -209,7 +280,7 @@ class DockerWorkerAdapterTest {
         stubRemoveContainer(dockerClient, CONTAINER_ID);
 
         DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
-        WorkerPort.WorkerHandle handle = adapter.submit(batch, projectPath, event -> { });
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, PROJECT_PATH, event -> { });
         WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
 
         assertFalse(result.isCrashed());
@@ -218,10 +289,24 @@ class DockerWorkerAdapterTest {
         assertTrue(result.testResults().get(0).failureDetail().orElseThrow().message().contains("no Surefire report was found"));
     }
 
-    private static void writeSurefireReport(Path projectPath, String className, String xml) throws IOException {
-        Path reportDir = projectPath.resolve("target/surefire-reports");
-        Files.createDirectories(reportDir);
-        Files.writeString(reportDir.resolve("TEST-" + className + ".xml"), xml);
+    /**
+     * Writes a Surefire report directly into a worker's per-worker target
+     * directory, mirroring what a real {@code mvn test} run would have
+     * produced at {@code <workerTargetDir>/surefire-reports/TEST-<class>.xml}.
+     * Swallows {@link IOException} rather than declaring {@code throws}
+     * because it is called from inside a Mockito {@code doAnswer}/lambda
+     * where checked exceptions are awkward to propagate; any failure here
+     * would simply surface as a missing report and a fallback synthesized
+     * result, which would fail the calling test's own assertions anyway.
+     */
+    private static void writeSurefireReportQuietly(Path workerTargetDir, String className, String xml) {
+        try {
+            Path reportDir = workerTargetDir.resolve("surefire-reports");
+            Files.createDirectories(reportDir);
+            Files.writeString(reportDir.resolve("TEST-" + className + ".xml"), xml);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Test
@@ -504,12 +589,41 @@ class DockerWorkerAdapterTest {
         return new ExecutionBatch(new BatchId(batchId), List.of(unit));
     }
 
+    private static Bind bindMountedAt(List<Bind> binds, String containerPath) {
+        return binds.stream()
+                .filter(bind -> bind.getVolume().getPath().equals(containerPath))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("no bind mounted at " + containerPath));
+    }
+
     private static CreateContainerCmd stubCreateContainer(DockerClient dockerClient, String containerId) {
+        return stubCreateContainer(dockerClient, containerId, hostConfig -> { });
+    }
+
+    /**
+     * Same as {@link #stubCreateContainer(DockerClient, String)}, but also
+     * hands the test {@code onHostConfigKnown} callback the real
+     * {@link HostConfig} passed to {@code withHostConfig(...)} right before
+     * {@code exec()} returns — e.g. so a test can locate the per-worker
+     * target-directory bind's real (temp-directory) path and either inspect
+     * it (it already exists on disk by this point, see {@code
+     * DockerWorkerAdapter#createWorkerTargetDir}) or write files into it to
+     * simulate what a real container would have produced, such as a Surefire
+     * report.
+     */
+    private static CreateContainerCmd stubCreateContainer(
+            DockerClient dockerClient, String containerId, Consumer<HostConfig> onHostConfigKnown
+    ) {
         CreateContainerCmd createCmd = mock(CreateContainerCmd.class, RETURNS_SELF);
         when(dockerClient.createContainerCmd(anyString())).thenReturn(createCmd);
+        ArgumentCaptor<HostConfig> hostConfigCaptor = ArgumentCaptor.forClass(HostConfig.class);
+        when(createCmd.withHostConfig(hostConfigCaptor.capture())).thenReturn(createCmd);
         CreateContainerResponse response = new CreateContainerResponse();
         response.setId(containerId);
-        when(createCmd.exec()).thenReturn(response);
+        doAnswer(invocation -> {
+            onHostConfigKnown.accept(hostConfigCaptor.getValue());
+            return response;
+        }).when(createCmd).exec();
         // createContainer() now calls describePerWorkerCost(), which inspects
         // the image, before it ever calls createContainerCmd(...).exec() —
         // stub a harmless empty-labels response by default (falls back to the

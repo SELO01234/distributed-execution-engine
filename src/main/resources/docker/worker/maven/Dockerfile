@@ -2,7 +2,8 @@
 #
 # Bundled inside build-runner's own jar as a classpath resource and built
 # automatically by DockerWorkerImageProvisioner the first time it is needed
-# (tagged build-runner/worker:maven) — there is no manual build step.
+# (tagged build-runner/worker:maven-<javaVersion>, e.g. build-runner/worker:maven-21)
+# — there is no manual build step.
 #
 # DockerWorkerAdapter starts one container per ExecutionBatch, bind-mounting
 # the project under test at /workspace/project (also the working directory)
@@ -11,7 +12,16 @@
 # "org.example.FooTest" or "org.example.FooTest#someMethod"). This image's
 # entrypoint is responsible for turning those tokens into an actual Maven
 # test run and exiting non-zero if any of them fail.
-FROM maven:3.9.9-eclipse-temurin-21
+#
+# The base image's JDK version is parameterized by the JAVA_VERSION build
+# arg (defaulting to 21 when not supplied), so DockerWorkerImageProvisioner
+# can build a per-project-Java-version worker image (e.g. JAVA_VERSION=17
+# for a project detected as targeting Java 17) from this same Dockerfile
+# rather than needing one Dockerfile per version. An ARG declared before the
+# first FROM is valid Dockerfile syntax specifically for substituting into
+# that FROM line.
+ARG JAVA_VERSION=21
+FROM maven:3.9.9-eclipse-temurin-${JAVA_VERSION}
 
 # Declares the resource footprint build-runner's pre-flight capacity check
 # and per-container resource limits assume for this worker image. Read by

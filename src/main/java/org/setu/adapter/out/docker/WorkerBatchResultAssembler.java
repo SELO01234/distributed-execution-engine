@@ -46,9 +46,14 @@ final class WorkerBatchResultAssembler {
      *
      * @param workerId             the worker that ran the container
      * @param batch                the batch that ran in the container
-     * @param projectPath          the host project root passed to
-     *                             {@code DockerWorkerAdapter#submit}, where
-     *                             Surefire reports are read from
+     * @param workerTargetDir      this worker's own per-worker host temp
+     *                             directory, bind-mounted read-write over the
+     *                             container's {@code target/} directory (see
+     *                             {@code DockerWorkerAdapter#createContainer}),
+     *                             where Surefire reports are read from — not
+     *                             the project root, since {@code target/} is
+     *                             no longer part of the (now read-only,
+     *                             shared) project source bind mount
      * @param exitCode             the container's exit code
      * @param duration             how long the worker ran
      * @param logTail              the container's captured log tail, attached
@@ -62,7 +67,7 @@ final class WorkerBatchResultAssembler {
      *                             documented "crashes or is killed" case
      */
     static WorkerResult buildResult(
-            WorkerId workerId, ExecutionBatch batch, Path projectPath, int exitCode, Duration duration,
+            WorkerId workerId, ExecutionBatch batch, Path workerTargetDir, int exitCode, Duration duration,
             String logTail, boolean terminationRequested
     ) {
         if (terminationRequested) {
@@ -78,7 +83,7 @@ final class WorkerBatchResultAssembler {
                     null);
             return WorkerResult.crashed(workerId, batch.id(), List.of(), duration, failure);
         }
-        List<TestResult> results = collectTestResults(batch, projectPath, exitCode, logTail);
+        List<TestResult> results = collectTestResults(batch, workerTargetDir, exitCode, logTail);
         return WorkerResult.completed(workerId, batch.id(), results, List.of(), duration);
     }
 
@@ -88,21 +93,22 @@ final class WorkerBatchResultAssembler {
      * per-method pass/fail/skip outcomes — and falling back to
      * {@link #synthesizeClassLevelResult} only when no report exists for it.
      *
-     * @param batch       the batch that ran in this container
-     * @param projectPath the host project root, where Surefire reports are
-     *                    read from (see {@link SurefireReportReader})
-     * @param exitCode    the container's exit code, used only by the
-     *                    class-level fallback
-     * @param logTail     the container's captured log tail, attached to the
-     *                    class-level fallback's {@link FailureDetail}
+     * @param batch           the batch that ran in this container
+     * @param workerTargetDir this worker's per-worker host temp directory,
+     *                        where Surefire reports are read from (see
+     *                        {@link SurefireReportReader})
+     * @param exitCode        the container's exit code, used only by the
+     *                        class-level fallback
+     * @param logTail         the container's captured log tail, attached to
+     *                        the class-level fallback's {@link FailureDetail}
      */
     private static List<TestResult> collectTestResults(
-            ExecutionBatch batch, Path projectPath, int exitCode, String logTail
+            ExecutionBatch batch, Path workerTargetDir, int exitCode, String logTail
     ) {
         List<TestResult> results = new ArrayList<>();
         for (TestUnit unit : batch.testUnits()) {
             Optional<List<TestResult>> classReport =
-                    SurefireReportReader.read(projectPath, unit.testClassName());
+                    SurefireReportReader.read(workerTargetDir, unit.testClassName());
             if (classReport.isEmpty()) {
                 results.add(synthesizeClassLevelResult(unit, exitCode, logTail));
                 continue;

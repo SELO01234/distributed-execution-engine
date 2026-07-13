@@ -204,6 +204,63 @@ class WorkerCatalogLoaderTest {
         assertThrows(WorkerCatalogException.class, () -> loader.resolveDefault(catalog, "maven", DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES));
     }
 
+    @Test
+    void resolveForJavaVersionPrefersTheVersionMatchOverTheEntryMarkedDefault() {
+        WorkerCatalog catalog = catalogWithRunner("maven", List.of(
+                runtime("17", "jdk17", null, null, false),
+                runtime("21", "jdk21", null, null, true)));
+
+        Optional<WorkerCatalogLoader.ResolvedRuntime> resolved =
+                loader.resolveForJavaVersion(catalog, "maven", "17", DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES);
+
+        assertTrue(resolved.isPresent());
+        assertEquals("jdk17", resolved.get().image());
+    }
+
+    @Test
+    void resolveForJavaVersionFallsBackToTheDefaultEntryWhenTheDetectedVersionIsNotPresent() {
+        WorkerCatalog catalog = catalogWithRunner("maven", List.of(
+                runtime("17", "jdk17", null, null, false),
+                runtime("21", "jdk21", null, null, true)));
+
+        Optional<WorkerCatalogLoader.ResolvedRuntime> resolved =
+                loader.resolveForJavaVersion(catalog, "maven", "9", DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES);
+
+        assertTrue(resolved.isPresent());
+        assertEquals("jdk21", resolved.get().image());
+    }
+
+    @Test
+    void resolveForJavaVersionThrowsWhenMultipleRuntimesDeclareTheSameDetectedVersion() {
+        WorkerCatalog catalog = catalogWithRunner("maven", List.of(
+                runtime("17", "jdk17-a", null, null, false),
+                runtime("17", "jdk17-b", null, null, false)));
+
+        assertThrows(WorkerCatalogException.class,
+                () -> loader.resolveForJavaVersion(catalog, "maven", "17", DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES));
+    }
+
+    @Test
+    void resolveForJavaVersionWithNullDetectedVersionMatchesResolveDefault() {
+        WorkerCatalog catalog = catalogWithRunner("maven", List.of(
+                runtime("17", "jdk17", null, null, false),
+                runtime("21", "jdk21", null, null, true)));
+
+        Optional<WorkerCatalogLoader.ResolvedRuntime> resolved =
+                loader.resolveForJavaVersion(catalog, "maven", null, DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES);
+        Optional<WorkerCatalogLoader.ResolvedRuntime> viaDefault =
+                loader.resolveDefault(catalog, "maven", DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES);
+
+        assertEquals(viaDefault, resolved);
+    }
+
+    @Test
+    void resolveForJavaVersionReturnsEmptyWhenNoRunnerEntryMatches() {
+        WorkerCatalog catalog = catalogWithRunner("go", List.of(runtime("1.22", "go-image", null, null, true)));
+
+        assertTrue(loader.resolveForJavaVersion(catalog, "maven", "17", DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES).isEmpty());
+    }
+
     private static WorkerCatalog catalogWithRunner(String type, List<RuntimeCatalogEntry> runtimes) {
         return new WorkerCatalog(List.of(new RunnerCatalogEntry(type, type, runtimes)));
     }
