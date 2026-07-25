@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.ToLongFunction;
 
 /**
@@ -15,11 +16,35 @@ import java.util.function.ToLongFunction;
  * derived from {@link #workerResults()} rather than stored redundantly, so
  * there is a single source of truth for what happened during the run.
  *
- * @param workerResults the result reported by every worker involved in the run
- * @param startedAt     when execution began
- * @param finishedAt    when execution ended; must not precede {@code startedAt}
+ * @param workerResults              the result reported by every worker
+ *                                   involved in the run
+ * @param startedAt                  when execution began
+ * @param finishedAt                 when execution ended; must not precede
+ *                                   {@code startedAt}
+ * @param mergedCoverageReportOrNull the single coverage report produced by
+ *                                   merging every worker's raw coverage data
+ *                                   (see {@link #coverageReports()}), or
+ *                                   {@code null} if the run produced no
+ *                                   coverage data to merge (e.g. every
+ *                                   worker crashed before running a test).
+ *                                   Named with an explicit {@code OrNull}
+ *                                   suffix, rather than following {@link
+ *                                   WorkerResult#workerFailure} exactly,
+ *                                   because a record's auto-generated
+ *                                   accessor must return the component's own
+ *                                   declared type — a component named
+ *                                   identically to the public {@link
+ *                                   #mergedCoverageReport()} accessor below
+ *                                   could not also return {@link Optional}.
+ *                                   Prefer that accessor; this component
+ *                                   exists only to carry the nullable value.
  */
-public record ExecutionSummary(List<WorkerResult> workerResults, Instant startedAt, Instant finishedAt) {
+public record ExecutionSummary(
+        List<WorkerResult> workerResults,
+        Instant startedAt,
+        Instant finishedAt,
+        CoverageReportReference mergedCoverageReportOrNull
+) {
 
     public ExecutionSummary {
         Objects.requireNonNull(workerResults, "workerResults must not be null");
@@ -66,14 +91,26 @@ public record ExecutionSummary(List<WorkerResult> workerResults, Instant started
     }
 
     /**
-     * @return every coverage report produced across all workers, merged into
-     * a single flat list; this is the raw material for a future reporting
-     * adapter to merge into one coverage report, not a merged report itself
+     * @return every coverage report produced across all workers, concatenated
+     * into a single flat list — the raw material {@link #mergedCoverageReport()}
+     * is built from, not a merged report itself. Kept around even once a
+     * merge exists, as diagnostic/traceability information (e.g. to inspect
+     * exactly which worker's data went into the merged result).
      */
     public List<CoverageReportReference> coverageReports() {
         return workerResults.stream()
                 .flatMap(result -> result.coverageReports().stream())
                 .toList();
+    }
+
+    /**
+     * @return the single coverage report produced by merging every worker's
+     * raw coverage data (see {@link #coverageReports()}) through a {@link
+     * org.setu.core.ports.out.CoverageMergePort}, or empty if the run
+     * produced no coverage data to merge
+     */
+    public Optional<CoverageReportReference> mergedCoverageReport() {
+        return Optional.ofNullable(mergedCoverageReportOrNull);
     }
 
     /**

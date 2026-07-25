@@ -13,6 +13,7 @@ import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
 import org.setu.core.ports.out.TestDiscoveryPort;
 
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -98,18 +99,18 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
             // nothing to schedule or run, so short-circuit rather than pass an
             // empty list into SchedulingEngine, which rejects it as a guard
             // against silently producing zero batches for a non-empty run.
-            return finish(List.of(), startedAt);
+            return finish(List.of(), startedAt, request.projectPath());
         }
 
         List<ExecutionBatch> batches = schedulingEngine.createBatches(testUnits, request.maxParallelWorkers());
         List<WorkerResult> workerResults = workerManager.runBatches(
                 batches, request.projectPath(), request.failFast(), reportingPort::onWorkerEvent);
 
-        return finish(workerResults, startedAt);
+        return finish(workerResults, startedAt, request.projectPath());
     }
 
-    private ExecutionSummary finish(List<WorkerResult> workerResults, Instant startedAt) {
-        ExecutionSummary summary = resultAggregator.aggregate(workerResults, startedAt, Instant.now());
+    private ExecutionSummary finish(List<WorkerResult> workerResults, Instant startedAt, Path projectPath) {
+        ExecutionSummary summary = resultAggregator.aggregate(workerResults, startedAt, Instant.now(), projectPath);
         reportingPort.onExecutionSummary(summary);
         return summary;
     }

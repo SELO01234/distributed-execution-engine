@@ -40,6 +40,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -110,6 +111,16 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@link DockerContainerWorkerHandle} immediately, and performs every actual
  * Docker interaction (container creation, start, live log streaming, waiting
  * for exit, and cleanup) on {@link #executor}.
+ *
+ * <p><b>Assumes one adapter instance per JVM run.</b> {@link #coverageClassesDirReset}
+ * (an instance field) is only a correct "reset the canonical coverage classes
+ * directory exactly once per run" guard because a composition root (see
+ * {@code Main#buildUseCase}) constructs exactly one {@code DockerWorkerAdapter}
+ * per CLI invocation — see that field's own Javadoc, and {@link
+ * CoverageArtifactStaging}'s matching note on its {@code static}
+ * {@code CLASSES_STAGING_LOCK}. A future refactor that reused one adapter
+ * instance across multiple runs, or ran two instances concurrently against
+ * the same project, would silently break this invariant.
  */
 public final class DockerWorkerAdapter implements WorkerPort {
 
@@ -189,6 +200,29 @@ public final class DockerWorkerAdapter implements WorkerPort {
      * cache rather than re-inspecting the image on every container creation.
      */
     private final AtomicReference<ResourceProfile> perWorkerCostCache = new AtomicReference<>();
+
+    /**
+     * Guards {@link #resetCoverageClassesDirectoryOnce}: {@code true} once
+     * the canonical coverage classes directory has been reset for this
+     * adapter instance's run. A composition root (see {@code Main
+     * #buildUseCase}) constructs a fresh {@link DockerWorkerAdapter} once per
+     * CLI invocation, so "once per adapter instance" is exactly "once per
+     * run" — see that method's Javadoc for why this reset must happen at
+     * all.
+     */
+    private final AtomicBoolean coverageClassesDirReset = new AtomicBoolean(false);
+
+    /**
+     * Serializes the check-and-reset in {@link #resetCoverageClassesDirectoryOnce}
+     * so that, of however many workers race to be first, exactly one
+     * actually performs the deletion and every other worker's call blocks
+     * until that deletion has completed — never merely "eventually true"
+     * (a plain {@code compareAndSet} without also blocking concurrent
+     * callers would let a fast second worker stage its own classes before
+     * the winning worker's delete had actually run, deleting what it just
+     * staged).
+     */
+    private final Object coverageClassesDirResetLock = new Object();
 
     /**
      * Creates an adapter using {@link #DEFAULT_WORKER_IMAGE} and an internally
@@ -438,6 +472,12 @@ public final class DockerWorkerAdapter implements WorkerPort {
             WorkerId workerId, ExecutionBatch batch, Path projectPath, WorkerEventListener listener,
             DockerContainerWorkerHandle handle
     ) {
+        // Must happen before any worker of this run gets anywhere near
+        // CoverageArtifactStaging#stage — see resetCoverageClassesDirectoryOnce's
+        // Javadoc for why a stale canonical classes directory left over from
+        // a previous run would otherwise silently corrupt this run's merged
+        // coverage report.
+        resetCoverageClassesDirectoryOnce(projectPath);
         Instant startedAt = Instant.now();
         String containerId = null;
         Path workerTargetDir = null;
@@ -461,7 +501,8 @@ public final class DockerWorkerAdapter implements WorkerPort {
 
             Duration duration = Duration.between(startedAt, Instant.now());
             result = WorkerBatchResultAssembler.buildResult(
-                    workerId, batch, workerTargetDir, exitCode, duration, logTail, handle.wasTerminationRequested());
+                    workerId, batch, projectPath, workerTargetDir, exitCode, duration, logTail,
+                    handle.wasTerminationRequested(), listener);
         } catch (Exception e) {
             Duration duration = Duration.between(startedAt, Instant.now());
             result = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(e));
@@ -476,6 +517,55 @@ public final class DockerWorkerAdapter implements WorkerPort {
         TempDirectoryCleanup.deleteRecursivelyQuietly(workerTargetDir);
         WorkerEventListeners.safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), result));
         return result;
+    }
+
+    /**
+     * Resets the canonical coverage classes directory (see {@link
+     * CoverageArtifactStaging#resetCanonicalClassesDirectory}) exactly once
+     * per {@link DockerWorkerAdapter} instance — i.e. exactly once per run,
+     * since a composition root builds a fresh adapter per CLI invocation
+     * (see {@code Main#buildUseCase}) — regardless of how many workers race
+     * to call this.
+     *
+     * <p><b>Why this can't just be "create if absent."</b> {@code
+     * JacocoCoverageMergeAdapter} deliberately leaves the canonical classes
+     * directory on disk after a successful merge (only the raw staged {@code
+     * .exec} files are cleaned up). Without this reset, a second
+     * build-runner run against the same, possibly-since-edited project would
+     * see {@link CoverageArtifactStaging#stage}'s "first worker to finish
+     * wins" check already satisfied by the *previous* run's leftover
+     * classes, silently skip staging entirely, and end up correlating this
+     * run's freshly merged {@code .exec} data against stale bytecode from
+     * the earlier run — a wrong report with no error to signal it.
+     *
+     * <p><b>Why a plain {@code compareAndSet} guard is not enough on its
+     * own.</b> If two workers finish at nearly the same moment and only the
+     * {@link #coverageClassesDirReset} flag itself were checked-and-set
+     * without also blocking on {@link #coverageClassesDirResetLock}, a
+     * "loser" of the {@code compareAndSet} could reach {@link
+     * CoverageArtifactStaging#stage} and stage its own classes *before* the
+     * "winner" had actually finished deleting the directory — the winner's
+     * (now-redundant, but still in-flight) delete would then wipe out what
+     * the loser just staged. This method's actual delete and the {@code
+     * true} flag it publishes only ever happen together, inside the same
+     * {@code synchronized} block, and every other worker's own call blocks
+     * on that same lock until it is released — so any worker that returns
+     * from this method, having either performed the reset itself or waited
+     * for another worker's reset to finish, is guaranteed the reset has
+     * already happened by the time it can possibly reach {@link
+     * CoverageArtifactStaging#stage} later in {@link #runWorker}.
+     */
+    private void resetCoverageClassesDirectoryOnce(Path projectPath) {
+        if (coverageClassesDirReset.get()) {
+            return;
+        }
+        synchronized (coverageClassesDirResetLock) {
+            if (coverageClassesDirReset.get()) {
+                return;
+            }
+            CoverageArtifactStaging.resetCanonicalClassesDirectory(projectPath);
+            coverageClassesDirReset.set(true);
+        }
     }
 
     /**

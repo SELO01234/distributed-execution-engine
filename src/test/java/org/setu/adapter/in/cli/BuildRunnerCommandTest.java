@@ -439,7 +439,7 @@ class BuildRunnerCommandTest {
 
     private static ExecutionSummary successfulSummary() {
         Instant now = Instant.now();
-        return new ExecutionSummary(List.of(), now, now);
+        return new ExecutionSummary(List.of(), now, now, null);
     }
 
     private static ExecutionSummary unsuccessfulSummary() {
@@ -451,7 +451,7 @@ class BuildRunnerCommandTest {
                 Duration.ofSeconds(1),
                 new FailureDetail("java.lang.OutOfMemoryError", "container OOM", null)
         );
-        return new ExecutionSummary(List.of(crashed), now, now.plusSeconds(1));
+        return new ExecutionSummary(List.of(crashed), now, now.plusSeconds(1), null);
     }
 
     /**

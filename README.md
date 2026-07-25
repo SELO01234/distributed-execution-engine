@@ -19,7 +19,8 @@ Given a project, it:
 3. Splits them evenly across up to `--max-workers` batches.
 4. Runs each batch in its own Docker container, streaming live, color-coded, per-worker logs as it goes.
 5. Reads each container's real Surefire test reports — not just its exit code — to recover an accurate, per-test pass/fail/skip breakdown, so one failing class doesn't get mistaken for every class in its batch having failed.
-6. Aggregates every worker's results into a single summary and exit code.
+6. Instruments each worker with JaCoCo and merges every worker's raw coverage data into a single `target/site/jacoco/jacoco.xml` — the same report a plain sequential `mvn test` run would produce, despite the tests having run split across N containers.
+7. Aggregates every worker's results into a single summary and exit code.
 
 ## Usage
 
@@ -95,7 +96,7 @@ build-runner --path=/workspace/project --runner=maven
 - `cpu_cores`/`memory` are each optional, independently of one another; whichever is omitted falls back to the same default this tool otherwise uses. `memory` accepts `Ki`/`Mi`/`Gi`/`Ti` binary quantities or a plain byte count.
 - The image is pulled from its registry using the Docker daemon's own credentials (i.e. whatever `docker login` you've already done on the host) — the catalog file never holds a registry credential itself, and is meant to live outside the project repo rather than be committed to it.
 
-**The image must speak Build Runner's worker contract**, not just be a JDK image: its entrypoint receives one argument per test unit (`org.example.FooTest` or `org.example.FooTest#method`), is expected to run them via Maven against the project mounted at its working directory, and must exit with Maven's own exit code. `src/main/resources/docker/worker/maven/Dockerfile` and `run-tests.sh` are exactly that — build from them (swapping in your own base image or registry) rather than pointing `image:` at a bare `eclipse-temurin`/`openjdk` tag, which has no idea what to do with a test class name.
+**The image must speak Build Runner's worker contract**, not just be a JDK image: its entrypoint receives one argument per test unit (`org.example.FooTest` or `org.example.FooTest#method`), is expected to run them via Maven against the project mounted at its working directory, and must exit with Maven's own exit code. It's also expected to attach JaCoCo's agent (via the `org.jacoco:jacoco-maven-plugin:<version>:prepare-agent` ad-hoc goal — never declared in the *target* project's own `pom.xml`) ahead of `test`, so build-runner can merge coverage across workers (see [Coverage](#coverage) below); an image whose entrypoint skips this step will still run tests correctly, but no `jacoco.xml` will ever be produced for that run — silently, not as an error. `src/main/resources/docker/worker/maven/Dockerfile` and `run-tests.sh` are exactly that — build from them (swapping in your own base image or registry) rather than pointing `image:` at a bare `eclipse-temurin`/`openjdk` tag, which has no idea what to do with a test class name.
 
 ### Exit codes
 
@@ -117,12 +118,27 @@ build-runner --path=/workspace/project --runner=maven
 [15:41:53.662] [worker-1] 5 passed, 0 failed, 0 skipped in 30s
 
 Aggregating reports...
+Coverage report written to /workspace/project/target/site/jacoco/jacoco.xml
 12 passed, 0 failed, 0 skipped (12 total)
 Finished in 30s.
 BUILD SUCCESSFUL
 ```
 
 Each worker's lines are rendered in a consistent color for the duration of the run, so output from workers running concurrently stays easy to follow. Set the `NO_COLOR` environment variable to disable this.
+
+## Coverage
+
+Build Runner produces a single, real `jacoco.xml` even though tests run split across N isolated containers — not a partial view from whichever worker happened to run a given class.
+
+Each worker attaches JaCoCo's Java agent (via the `prepare-agent` ad-hoc goal, never declared in your project's own `pom.xml`) ahead of `test`, so it writes raw execution data (`target/jacoco.exec`) rather than a report. Before that worker's isolated `target/` is torn down, Build Runner stages that raw data out; once every worker has finished, it merges all of it — using JaCoCo's own library directly, the same way `jacoco:merge` + `jacoco:report` do internally — into one report at:
+
+```
+<project>/target/site/jacoco/jacoco.xml
+```
+
+the exact path a plain sequential `mvn test` + JaCoCo run would produce, so existing tooling that already looks there (CI coverage gates, IDE plugins, SonarQube, etc.) picks it up unchanged. The console prints the report's path once it's written (see "Example output" above); if that line is missing, no coverage data was produced that run — e.g. every worker crashed before running a test, or (for a `--config`-supplied image) that image's entrypoint doesn't attach the JaCoCo agent (see the worker catalog note above).
+
+Coverage collection is always on — there's no flag to disable it.
 
 ## Architecture
 
@@ -140,10 +156,10 @@ Build Runner follows **Hexagonal Architecture (Ports & Adapters)**.
                       output ports
                             v
                       OUTPUT ADAPTERS
-       Docker (workers) · Maven (discovery) · Console (reporting)
+  Docker (workers) · Maven (discovery) · Console (reporting) · JaCoCo (coverage merge)
 ```
 
-The **core** (`org.setu.core`) holds the domain model and orchestration logic — scheduling, worker lifecycle management, result aggregation — and has zero dependency on Docker, Maven, or the CLI. It only knows about the **ports** it depends on: interfaces like `WorkerPort`, `ProjectAnalysisPort`, `TestDiscoveryPort`, and `ReportingPort`. Every concrete technology lives in an **adapter** (`org.setu.adapter`) that implements one of those ports.
+The **core** (`org.setu.core`) holds the domain model and orchestration logic — scheduling, worker lifecycle management, result aggregation — and has zero dependency on Docker, Maven, JaCoCo, or the CLI. It only knows about the **ports** it depends on: interfaces like `WorkerPort`, `ProjectAnalysisPort`, `TestDiscoveryPort`, `ReportingPort`, and `CoverageMergePort`. Every concrete technology lives in an **adapter** (`org.setu.adapter`) that implements one of those ports.
 
 ### Why this architecture
 
@@ -154,4 +170,4 @@ The **core** (`org.setu.core`) holds the domain model and orchestration logic �
 
 ## Project status
 
-Early development. Currently supports Maven + JUnit projects, executed in Docker containers on a single machine, with even (count-based) batch distribution. See `CLAUDE.md` for the full architecture reference and roadmap — historical-duration-aware scheduling, Spring-context grouping, flaky test detection, and additional execution backends are tracked there as future extensions, not yet implemented.
+Early development. Currently supports Maven + JUnit projects, executed in Docker containers on a single machine, with even (count-based) batch distribution and merged JaCoCo coverage reporting. See `CLAUDE.md` for the full architecture reference and roadmap — historical-duration-aware scheduling, Spring-context grouping, flaky test detection, and additional execution backends are tracked there as future extensions, not yet implemented.

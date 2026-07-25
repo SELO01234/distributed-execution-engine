@@ -14,6 +14,7 @@ import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.event.WorkerEvent;
 import org.setu.core.domain.exception.InsufficientCapacityException;
+import org.setu.core.ports.out.CoverageMergePort;
 import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
 import org.setu.core.ports.out.WorkerPort;
@@ -24,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -39,6 +41,14 @@ import static org.mockito.Mockito.when;
 
 class ExecutionOrchestratorTest {
 
+    /**
+     * None of these tests produce any coverage data, so {@link
+     * ResultAggregator} never calls this port; it exists only to satisfy
+     * {@link ResultAggregator}'s constructor.
+     */
+    private static final CoverageMergePort NO_OP_COVERAGE_MERGE_PORT =
+            (rawReports, classesDirectory, projectRoot) -> Optional.empty();
+
     @Test
     void shortCircuitsWithAnEmptySuccessfulSummaryWhenNoTestsAreDiscovered() {
         List<ExecutionBatch> submittedBatches = new ArrayList<>();
@@ -53,7 +63,7 @@ class ExecutionOrchestratorTest {
                 metadata -> List.of(),
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
-                new ResultAggregator(),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
                 reportingPort
         );
 
@@ -86,7 +96,7 @@ class ExecutionOrchestratorTest {
                 metadata -> List.of(unitA, unitB),
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
-                new ResultAggregator(),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
                 reportingPort
         );
 
@@ -118,7 +128,7 @@ class ExecutionOrchestratorTest {
                 metadata -> List.of(),
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
-                new ResultAggregator(),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
                 reportingPort
         );
 
@@ -154,7 +164,7 @@ class ExecutionOrchestratorTest {
                 metadata -> List.of(unit),
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
-                new ResultAggregator(),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
                 reportingPort
         );
 
@@ -189,7 +199,7 @@ class ExecutionOrchestratorTest {
                 metadata -> List.of(),
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
-                new ResultAggregator(),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
                 new RecordingReportingPort()
         );
 
@@ -219,7 +229,7 @@ class ExecutionOrchestratorTest {
                 metadata -> List.of(),
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
-                new ResultAggregator(),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
                 new RecordingReportingPort()
         );
 
@@ -250,7 +260,7 @@ class ExecutionOrchestratorTest {
                 metadata -> List.of(unit),
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
-                new ResultAggregator(),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
                 reportingPort
         );
 

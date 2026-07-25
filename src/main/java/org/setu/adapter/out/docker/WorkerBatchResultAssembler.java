@@ -1,11 +1,13 @@
 package org.setu.adapter.out.docker;
 
+import org.setu.core.domain.CoverageReportReference;
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.FailureDetail;
 import org.setu.core.domain.TestResult;
 import org.setu.core.domain.TestUnit;
 import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
+import org.setu.core.ports.out.WorkerPort;
 
 import java.nio.file.Path;
 import java.time.Duration;
@@ -20,6 +22,24 @@ import java.util.Optional;
  * {@code WorkerResult}", matching the split already applied to Surefire XML
  * parsing ({@link SurefireReportReader}) and image provisioning
  * ({@link DockerWorkerImageProvisioner}) in this same package.
+ *
+ * <p><b>Coverage artifact staging.</b> Before {@code workerTargetDir} is
+ * deleted, {@link #buildResult} also delegates to {@link CoverageArtifactStaging#stage}
+ * to copy this worker's raw JaCoCo {@code .exec} data (and, once per run,
+ * the canonical compiled-classes directory) out to locations that survive
+ * that deletion — see that class's Javadoc for why. The resulting {@link
+ * CoverageReportReference} list is attached to {@link WorkerResult#coverageReports()}
+ * on every path <b>reached by {@link #buildResult} itself</b>, including its
+ * {@code terminationRequested} branch, since even a worker stopped early may
+ * have produced partial, still-legitimate coverage data for whatever tests it
+ * ran before being told to stop. This does <b>not</b> cover every way a
+ * {@code WorkerResult} can end up crashed: {@link DockerWorkerAdapter#runWorker}'s
+ * own outer {@code catch (Exception e)} — reached when, for example, {@code
+ * waitContainerCmd} itself throws after the container has already exited —
+ * builds its crashed result directly via {@link WorkerResult#crashed} and
+ * never reaches this class at all, so any partial coverage data a worker
+ * produced before that kind of failure is currently dropped. That gap is a
+ * known limitation, not something this class can fix from the outside.
  *
  * <p><b>Per-test result granularity.</b> {@link #buildResult} prefers each of
  * the batch's classes' real Surefire XML report (see {@link SurefireReportReader})
@@ -46,6 +66,12 @@ final class WorkerBatchResultAssembler {
      *
      * @param workerId             the worker that ran the container
      * @param batch                the batch that ran in the container
+     * @param projectRoot          the root directory of the project under
+     *                             test, used only to resolve the canonical
+     *                             coverage classes directory that {@link
+     *                             CoverageArtifactStaging#stage} stages
+     *                             {@code workerTargetDir/classes} into (see
+     *                             that class's Javadoc)
      * @param workerTargetDir      this worker's own per-worker host temp
      *                             directory, bind-mounted read-write over the
      *                             container's {@code target/} directory (see
@@ -65,11 +91,20 @@ final class WorkerBatchResultAssembler {
      *                             not as every test having failed, per
      *                             {@link org.setu.core.domain.event.WorkerEvent.Failure}'s
      *                             documented "crashes or is killed" case
+     * @param listener             notified of a {@link
+     *                             org.setu.core.domain.event.WorkerEvent.CoverageGenerated}
+     *                             event for each coverage report {@link
+     *                             CoverageArtifactStaging#stage} successfully
+     *                             stages, per CLAUDE.md's documented worker
+     *                             event set; forwarded to that method
+     *                             unchanged, see its Javadoc
      */
     static WorkerResult buildResult(
-            WorkerId workerId, ExecutionBatch batch, Path workerTargetDir, int exitCode, Duration duration,
-            String logTail, boolean terminationRequested
+            WorkerId workerId, ExecutionBatch batch, Path projectRoot, Path workerTargetDir, int exitCode,
+            Duration duration, String logTail, boolean terminationRequested, WorkerPort.WorkerEventListener listener
     ) {
+        List<CoverageReportReference> coverageReports =
+                CoverageArtifactStaging.stage(workerId, listener, workerTargetDir, projectRoot);
         if (terminationRequested) {
             // wasTerminationRequested() reflects that terminate() was called,
             // not that it necessarily caused the container to stop — a
@@ -81,10 +116,16 @@ final class WorkerBatchResultAssembler {
                     "worker was requested to terminate around the time it finished (container exit code "
                             + exitCode + ")",
                     null);
-            return WorkerResult.crashed(workerId, batch.id(), List.of(), duration, failure);
+            // Goes through WorkerResult's own designated crashed(...) factory
+            // (the 6-arg overload that accepts coverageReports) rather than
+            // the record's raw canonical constructor, now that the core side
+            // widened that factory to accept a terminated/crashed worker's
+            // own staged exec data (it may well have completed some tests
+            // before being told to stop).
+            return WorkerResult.crashed(workerId, batch.id(), List.of(), coverageReports, duration, failure);
         }
         List<TestResult> results = collectTestResults(batch, workerTargetDir, exitCode, logTail);
-        return WorkerResult.completed(workerId, batch.id(), results, List.of(), duration);
+        return WorkerResult.completed(workerId, batch.id(), results, coverageReports, duration);
     }
 
     /**

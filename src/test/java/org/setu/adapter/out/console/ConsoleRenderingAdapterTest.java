@@ -94,7 +94,7 @@ class ConsoleRenderingAdapterTest {
         Capture capture = Capture.create();
         ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err, true);
         Instant start = Instant.parse("2026-01-01T00:00:00Z");
-        ExecutionSummary summary = new ExecutionSummary(List.of(), start, start.plusSeconds(1));
+        ExecutionSummary summary = new ExecutionSummary(List.of(), start, start.plusSeconds(1), null);
 
         adapter.onExecutionSummary(summary);
 
@@ -221,34 +221,36 @@ class ConsoleRenderingAdapterTest {
         TestResult passed = TestResult.passed(new TestUnitId("t1"), Duration.ofMillis(1));
         WorkerResult result = WorkerResult.completed(new WorkerId("worker-1"), new BatchId("batch-1"),
                 List.of(passed), List.of(), Duration.ofSeconds(1));
-        ExecutionSummary summary = new ExecutionSummary(List.of(result), start, finish);
+        ExecutionSummary summary = new ExecutionSummary(List.of(result), start, finish, null);
 
         adapter.onExecutionSummary(summary);
 
         String out = capture.outText();
-        assertFalse(out.contains("Coverage merged."));
+        assertFalse(out.contains("Coverage report written to"));
         assertTrue(out.contains("1 passed, 0 failed, 0 skipped (1 total)"));
         assertTrue(out.contains("Finished in 6m 12s."));
         assertTrue(out.contains("BUILD SUCCESSFUL"));
     }
 
     @Test
-    void executionSummaryReportsCoverageMergedAndBuildFailedWhenUnsuccessful() {
+    void executionSummaryReportsMergedCoveragePathAndBuildFailedWhenUnsuccessful() {
         Capture capture = Capture.create();
         ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err);
         Instant start = Instant.parse("2026-01-01T00:00:00Z");
         Instant finish = start.plusSeconds(45);
         FailureDetail failureDetail = new FailureDetail("java.lang.AssertionError", "boom", null);
         TestResult failed = TestResult.failed(new TestUnitId("t1"), Duration.ofMillis(1), failureDetail);
-        CoverageReportReference coverage = new CoverageReportReference(Path.of("target/jacoco.xml"), "jacoco-xml");
+        CoverageReportReference rawCoverage = new CoverageReportReference(Path.of("target/jacoco.exec"), "jacoco-exec");
         WorkerResult result = WorkerResult.completed(new WorkerId("worker-1"), new BatchId("batch-1"),
-                List.of(failed), List.of(coverage), Duration.ofSeconds(1));
-        ExecutionSummary summary = new ExecutionSummary(List.of(result), start, finish);
+                List.of(failed), List.of(rawCoverage), Duration.ofSeconds(1));
+        CoverageReportReference mergedCoverage =
+                new CoverageReportReference(Path.of("target/site/jacoco/jacoco.xml"), "jacoco-xml");
+        ExecutionSummary summary = new ExecutionSummary(List.of(result), start, finish, mergedCoverage);
 
         adapter.onExecutionSummary(summary);
 
         String out = capture.outText();
-        assertTrue(out.contains("Coverage merged."));
+        assertTrue(out.contains("Coverage report written to " + mergedCoverage.location()));
         assertTrue(out.contains("0 passed, 1 failed, 0 skipped (1 total)"));
         assertTrue(out.contains("Finished in 45s."));
         assertTrue(out.contains("BUILD FAILED"));
@@ -260,12 +262,12 @@ class ConsoleRenderingAdapterTest {
         ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err);
         Instant start = Instant.parse("2026-01-01T00:00:00Z");
         Instant finish = start.plusSeconds(1);
-        ExecutionSummary summary = new ExecutionSummary(List.of(), start, finish);
+        ExecutionSummary summary = new ExecutionSummary(List.of(), start, finish, null);
 
         adapter.onExecutionSummary(summary);
 
         String out = capture.outText();
-        assertFalse(out.contains("Coverage merged."));
+        assertFalse(out.contains("Coverage report written to"));
         assertFalse(out.contains("worker(s) crashed."));
         assertTrue(out.contains("0 passed, 0 failed, 0 skipped (0 total)"));
         assertTrue(out.contains("BUILD SUCCESSFUL"));
@@ -280,12 +282,12 @@ class ConsoleRenderingAdapterTest {
         FailureDetail crashDetail = new FailureDetail("OOMKilled", "container ran out of memory", null);
         WorkerResult crashed = WorkerResult.crashed(new WorkerId("worker-1"), new BatchId("batch-1"),
                 List.of(), Duration.ofSeconds(3), crashDetail);
-        ExecutionSummary summary = new ExecutionSummary(List.of(crashed), start, finish);
+        ExecutionSummary summary = new ExecutionSummary(List.of(crashed), start, finish, null);
 
         adapter.onExecutionSummary(summary);
 
         String out = capture.outText();
-        assertFalse(out.contains("Coverage merged."));
+        assertFalse(out.contains("Coverage report written to"));
         assertTrue(out.contains("1 worker(s) crashed."));
         assertTrue(out.contains("BUILD FAILED"));
     }
@@ -301,7 +303,7 @@ class ConsoleRenderingAdapterTest {
         Capture capture = Capture.create();
         ConsoleRenderingAdapter adapter = new ConsoleRenderingAdapter(capture.out, capture.err);
         Instant start = Instant.parse("2026-01-01T00:00:00Z");
-        ExecutionSummary summary = new ExecutionSummary(List.of(), start, start.plusSeconds(1));
+        ExecutionSummary summary = new ExecutionSummary(List.of(), start, start.plusSeconds(1), null);
 
         AtomicBoolean keepGoing = new AtomicBoolean(true);
         ExecutorService pool = Executors.newFixedThreadPool(4);

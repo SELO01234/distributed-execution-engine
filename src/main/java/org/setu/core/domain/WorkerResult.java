@@ -74,6 +74,15 @@ public record WorkerResult(
      * Creates the result of a worker that crashed before completing its
      * batch, optionally carrying whatever partial results it managed to
      * report first.
+     *
+     * <p>Delegates to {@link #crashed(WorkerId, BatchId, List, List, Duration,
+     * FailureDetail)} with no coverage reports. This overload exists purely
+     * for source compatibility with the many crash sites (worker-manager
+     * timeout/failure handling, Docker adapter crash paths, tests) that were
+     * written before crashed workers were known to be able to produce
+     * partial coverage — none of those callers have coverage data on hand,
+     * so forcing them to pass {@code List.of()} explicitly would be noise
+     * rather than information.
      */
     public static WorkerResult crashed(
             WorkerId workerId,
@@ -82,7 +91,33 @@ public record WorkerResult(
             Duration duration,
             FailureDetail failure
     ) {
-        return new WorkerResult(workerId, batchId, partialResults, List.of(), duration,
+        return crashed(workerId, batchId, partialResults, List.of(), duration, failure);
+    }
+
+    /**
+     * Creates the result of a worker that crashed before completing its
+     * batch, additionally carrying whatever coverage reports it managed to
+     * flush before terminating.
+     *
+     * <p>A worker that is asked to terminate (or that crashes mid-run) may
+     * still have written legitimate, usable coverage data for the tests it
+     * did complete — crashing and "produced no coverage" are independent
+     * facts, so this overload lets a caller that has coverage data in hand
+     * (e.g. an adapter reading whatever coverage artifacts survived a
+     * termination) attach it to the crash result through the same
+     * designated construction path as every other {@code WorkerResult},
+     * rather than reaching past this factory to the canonical record
+     * constructor.
+     */
+    public static WorkerResult crashed(
+            WorkerId workerId,
+            BatchId batchId,
+            List<TestResult> partialResults,
+            List<CoverageReportReference> coverageReports,
+            Duration duration,
+            FailureDetail failure
+    ) {
+        return new WorkerResult(workerId, batchId, partialResults, coverageReports, duration,
                 Objects.requireNonNull(failure, "failure must not be null"));
     }
 

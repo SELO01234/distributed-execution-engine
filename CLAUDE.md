@@ -52,7 +52,7 @@ src/main/java/org/setu/
 │   ├── domain/                  # Immutable models: TestUnit, ExecutionBatch, WorkerResult, ExecutionSummary
 │   ├── ports/
 │   │   ├── in/                  # Input ports (use-case interfaces the CLI calls)
-│   │   └── out/                 # Output ports (interfaces core depends on): WorkerPort, TestDiscoveryPort, ProjectAnalysisPort, ReportingPort
+│   │   └── out/                 # Output ports (interfaces core depends on): WorkerPort, TestDiscoveryPort, ProjectAnalysisPort, ReportingPort, CoverageMergePort
 │   └── service/                 # Core implementations: SchedulingEngine, ResultAggregator, WorkerManager
 │
 └── adapter/
@@ -61,7 +61,8 @@ src/main/java/org/setu/
     └── out/
         ├── docker/              # DockerWorkerAdapter implements WorkerPort
         ├── maven/               # MavenTestDiscoveryAdapter implements TestDiscoveryPort
-        └── console/             # ConsoleRenderingAdapter implements ReportingPort
+        ├── console/             # ConsoleRenderingAdapter implements ReportingPort
+        └── coverage/            # JacocoCoverageMergeAdapter implements CoverageMergePort
 ```
 
 - **Entry point:** `org.setu.Main` (configured as the JAR manifest main class)
@@ -128,6 +129,7 @@ The architecture is **Hexagonal (Ports & Adapters)**. The core hexagon is techno
 ┌───────────────────────▼─────────────────────────────┐
 │                  OUTPUT ADAPTERS                    │
 │  DockerWorker · MavenDiscovery · ConsoleRenderer    │
+│  · JacocoCoverageMerge                              │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -138,8 +140,8 @@ The architecture is **Hexagonal (Ports & Adapters)**. The core hexagon is techno
 | CLI (`BuildRunnerCommand`) | Input adapter |
 | `RunExecutionUseCase` | Input port |
 | `SchedulingEngine`, `ResultAggregator`, `WorkerManager` | Core service |
-| `WorkerPort`, `TestDiscoveryPort`, `ProjectAnalysisPort`, `ReportingPort` | Output ports |
-| `DockerWorkerAdapter`, `MavenTestDiscoveryAdapter`, `ConsoleRenderingAdapter` | Output adapters |
+| `WorkerPort`, `TestDiscoveryPort`, `ProjectAnalysisPort`, `ReportingPort`, `CoverageMergePort` | Output ports |
+| `DockerWorkerAdapter`, `MavenTestDiscoveryAdapter`, `ConsoleRenderingAdapter`, `JacocoCoverageMergeAdapter` | Output adapters |
 
 Each component has a single responsibility and communicates through interfaces.
  

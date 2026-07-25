@@ -155,9 +155,13 @@ public final class ConsoleRenderingAdapter implements ReportingPort {
         StringBuilder text = new StringBuilder();
         text.append(System.lineSeparator());
         text.append("Aggregating reports...").append(System.lineSeparator());
-        if (!summary.coverageReports().isEmpty()) {
-            text.append("Coverage merged.").append(System.lineSeparator());
-        }
+        // Gated on the real merged report (mergedCoverageReport()), not the
+        // flat, unmerged summary.coverageReports() list: a project can have
+        // raw per-worker coverage data without a merge having succeeded (or
+        // without one having been attempted at all), so only the former is
+        // proof that a usable report actually exists on disk.
+        summary.mergedCoverageReport().ifPresent(report ->
+                text.append("Coverage report written to ").append(report.location()).append(System.lineSeparator()));
         text.append(String.format("%d passed, %d failed, %d skipped (%d total)",
                 summary.passedCount(), summary.failedCount(), summary.skippedCount(), summary.totalTests()));
         text.append(System.lineSeparator());

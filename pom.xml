@@ -23,6 +23,16 @@
 
         <docker-java.version>3.6.0</docker-java.version>
 
+        <!-- Coverage merging. Must be kept identical to the ad-hoc
+             "org.jacoco:jacoco-maven-plugin:<version>:prepare-agent" goal
+             coordinates run-tests.sh invokes inside each worker container
+             (src/main/resources/docker/worker/maven/run-tests.sh): the
+             .exec format written by a given jacoco-maven-plugin version is
+             only guaranteed readable by the exact same org.jacoco.core
+             version used here to merge/analyze it. If either changes,
+             update the other. -->
+        <jacoco.version>0.8.15</jacoco.version>
+
         <!-- Must match docker-java 3.6.0's own pinned jackson.version (see its
              parent POM), since jackson-databind is already on the classpath
              transitively via docker-java-core: pinning here avoids a runtime
@@ -62,6 +72,25 @@
             <groupId>com.github.docker-java</groupId>
             <artifactId>docker-java-transport-httpclient5</artifactId>
             <version>${docker-java.version}</version>
+        </dependency>
+
+        <!-- Coverage merging (JacocoCoverageMergeAdapter). Deliberately NOT
+             jacoco-maven-plugin itself: that plugin instruments and reports
+             on *this* project's own build, whereas build-runner needs to
+             read/merge/analyze a *target* project's coverage data using
+             JaCoCo's plain Java API — see run-tests.sh, which invokes the
+             plugin ad-hoc (by full coordinates) inside worker containers
+             instead. -->
+        <dependency>
+            <groupId>org.jacoco</groupId>
+            <artifactId>org.jacoco.core</artifactId>
+            <version>${jacoco.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.jacoco</groupId>
+            <artifactId>org.jacoco.report</artifactId>
+            <version>${jacoco.version}</version>
         </dependency>
 
         <!-- Worker catalog config (YAML) -->

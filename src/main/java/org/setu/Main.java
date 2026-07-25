@@ -6,12 +6,14 @@ import org.setu.adapter.in.cli.RunExecutionUseCaseFactory;
 import org.setu.adapter.out.config.WorkerCatalog;
 import org.setu.adapter.out.config.WorkerCatalogLoader;
 import org.setu.adapter.out.console.ConsoleRenderingAdapter;
+import org.setu.adapter.out.coverage.JacocoCoverageMergeAdapter;
 import org.setu.adapter.out.docker.DockerWorkerAdapter;
 import org.setu.adapter.out.docker.DockerWorkerImageProvisioner;
 import org.setu.adapter.out.maven.MavenProjectAnalysisAdapter;
 import org.setu.adapter.out.maven.MavenTestDiscoveryAdapter;
 import org.setu.core.domain.ProjectMetadata;
 import org.setu.core.ports.in.RunExecutionUseCase;
+import org.setu.core.ports.out.CoverageMergePort;
 import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
 import org.setu.core.ports.out.TestDiscoveryPort;
@@ -145,7 +147,8 @@ public final class Main {
 
         SchedulingEngine schedulingEngine = new SchedulingEngine(new EvenDistributionStrategy());
         WorkerManager workerManager = new WorkerManager(workerPort);
-        ResultAggregator resultAggregator = new ResultAggregator();
+        CoverageMergePort coverageMergePort = new JacocoCoverageMergeAdapter();
+        ResultAggregator resultAggregator = new ResultAggregator(coverageMergePort);
 
         return new ExecutionOrchestrator(
                 projectAnalysisPort,

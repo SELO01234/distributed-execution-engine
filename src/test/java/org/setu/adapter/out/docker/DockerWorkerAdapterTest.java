@@ -23,8 +23,10 @@ import com.github.dockerjava.api.model.Info;
 import com.github.dockerjava.api.model.StreamType;
 import com.github.dockerjava.api.model.WaitResponse;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.setu.core.domain.BatchId;
+import org.setu.core.domain.CoverageReportReference;
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.ResourceProfile;
 import org.setu.core.domain.TestOutcome;
@@ -34,6 +36,7 @@ import org.setu.core.domain.TestUnitId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.event.WorkerEvent;
 import org.setu.core.ports.out.WorkerPort;
+import org.setu.core.service.ResultAggregator;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -304,6 +307,111 @@ class DockerWorkerAdapterTest {
             Path reportDir = workerTargetDir.resolve("surefire-reports");
             Files.createDirectories(reportDir);
             Files.writeString(reportDir.resolve("TEST-" + className + ".xml"), xml);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Exercises {@link DockerWorkerAdapter#runWorker} actually invoking
+     * {@link CoverageArtifactStaging#stage} end-to-end (not just {@link
+     * CoverageArtifactStagingTest}'s isolated unit tests of the staging logic
+     * alone): a {@code jacoco.exec} file (and a compiled-classes directory)
+     * written directly into the worker's per-worker target directory — via
+     * {@code stubCreateContainer}'s {@code onHostConfigKnown} hook, exactly
+     * as {@link #writeSurefireReportQuietly} already simulates a real Surefire
+     * report for other tests in this class — must survive {@code
+     * workerTargetDir}'s own deletion and end up on the final {@link
+     * WorkerResult#coverageReports()}, and staging it must emit a {@link
+     * WorkerEvent.CoverageGenerated} event.
+     */
+    @Test
+    void coverageArtifactsWrittenIntoWorkerTargetDirAreStagedAndReflectedInTheFinalResult(@TempDir Path projectRoot)
+            throws Exception {
+        DockerClient dockerClient = mock(DockerClient.class);
+        ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");
+
+        stubCreateContainer(dockerClient, CONTAINER_ID, hostConfig -> {
+            Path workerTargetDir = Path.of(bindMountedAt(
+                    List.of(hostConfig.getBinds()), DockerWorkerAdapter.CONTAINER_PROJECT_DIR + "/target").getPath());
+            writeCoverageArtifactsQuietly(workerTargetDir, "Foo");
+        });
+        stubStartContainer(dockerClient, CONTAINER_ID);
+        stubLogStream(dockerClient, CONTAINER_ID);
+        stubWaitContainer(dockerClient, CONTAINER_ID, 0);
+        stubRemoveContainer(dockerClient, CONTAINER_ID);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        List<WorkerEvent> events = new CopyOnWriteArrayList<>();
+
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, projectRoot, events::add);
+        WorkerResult result = handle.result().get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, result.coverageReports().size());
+        CoverageReportReference report = result.coverageReports().get(0);
+        assertEquals(CoverageArtifactStaging.COVERAGE_EXEC_FORMAT, report.format());
+        assertTrue(Files.exists(report.location()),
+                "the staged exec file must survive even after the worker's own per-worker target dir is deleted");
+
+        assertTrue(events.stream().anyMatch(WorkerEvent.CoverageGenerated.class::isInstance),
+                "runWorker must emit a CoverageGenerated event once coverage data is staged, per CLAUDE.md's "
+                        + "documented worker events");
+    }
+
+    /**
+     * Proves {@link DockerWorkerAdapter#resetCoverageClassesDirectoryOnce} is
+     * genuinely wired into {@link DockerWorkerAdapter#runWorker} (and not just
+     * unit-tested in isolation, see {@link CoverageArtifactStagingTest}): a
+     * canonical coverage classes directory pre-populated with a stale
+     * leftover class — simulating an earlier build-runner run against this
+     * same project — must be wiped by the time this run's own worker stages
+     * its own fresh classes.
+     */
+    @Test
+    void runWorkerResetsTheCanonicalCoverageClassesDirectoryOnceBeforeStagingAnyNewClasses(@TempDir Path projectRoot)
+            throws Exception {
+        Path canonicalClassesDir = projectRoot.resolve(ResultAggregator.COVERAGE_CLASSES_DIRECTORY);
+        Files.createDirectories(canonicalClassesDir);
+        Files.writeString(canonicalClassesDir.resolve("StaleFromPreviousRun.class"), "stale-from-a-previous-run");
+
+        DockerClient dockerClient = mock(DockerClient.class);
+        ExecutionBatch batch = singleUnitBatch("batch-a", "org.example.ATest");
+
+        stubCreateContainer(dockerClient, CONTAINER_ID, hostConfig -> {
+            Path workerTargetDir = Path.of(bindMountedAt(
+                    List.of(hostConfig.getBinds()), DockerWorkerAdapter.CONTAINER_PROJECT_DIR + "/target").getPath());
+            writeCoverageArtifactsQuietly(workerTargetDir, "FreshClass");
+        });
+        stubStartContainer(dockerClient, CONTAINER_ID);
+        stubLogStream(dockerClient, CONTAINER_ID);
+        stubWaitContainer(dockerClient, CONTAINER_ID, 0);
+        stubRemoveContainer(dockerClient, CONTAINER_ID);
+
+        DockerWorkerAdapter adapter = new DockerWorkerAdapter(dockerClient, "build-runner/worker:test", Runnable::run);
+        WorkerPort.WorkerHandle handle = adapter.submit(batch, projectRoot, event -> { });
+        handle.result().get(5, TimeUnit.SECONDS);
+
+        assertFalse(Files.exists(canonicalClassesDir.resolve("StaleFromPreviousRun.class")),
+                "resetCoverageClassesDirectoryOnce must have deleted the stale leftover before this worker "
+                        + "staged its own classes");
+        assertTrue(Files.exists(canonicalClassesDir.resolve("FreshClass.class")),
+                "this worker's own classes must be staged after the reset");
+    }
+
+    /**
+     * Writes a fake {@code jacoco.exec} file and a compiled-classes directory
+     * directly into a worker's per-worker target directory, mirroring what a
+     * real {@code mvn test} run with the JaCoCo agent attached would have
+     * produced. Swallows {@link IOException} for the same reason {@link
+     * #writeSurefireReportQuietly} does: this runs from inside a Mockito
+     * {@code doAnswer}/lambda where checked exceptions are awkward to
+     * propagate.
+     */
+    private static void writeCoverageArtifactsQuietly(Path workerTargetDir, String classFileBaseName) {
+        try {
+            Files.writeString(workerTargetDir.resolve(CoverageArtifactStaging.JACOCO_EXEC_FILENAME), "fake-exec-data");
+            Path classesDir = Files.createDirectories(workerTargetDir.resolve(CoverageArtifactStaging.CLASSES_DIR_NAME));
+            Files.writeString(classesDir.resolve(classFileBaseName + ".class"), "fake-bytecode");
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
