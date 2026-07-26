@@ -5,6 +5,7 @@ import org.setu.core.domain.ExecutionSummary;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.ports.out.CoverageMergePort;
 
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Comparator;
@@ -43,6 +44,29 @@ public final class ResultAggregator {
      */
     public static final Path COVERAGE_CLASSES_DIRECTORY = Path.of("target", "build-runner", "coverage-classes");
 
+    /**
+     * Total order over worker ids that sorts a shared textual prefix with
+     * differing trailing numeric suffixes numerically (e.g. {@code
+     * docker-worker-2} before {@code docker-worker-10}), rather than
+     * lexicographically comparing them as plain strings, while still being a
+     * valid — i.e. transitive — comparator for any mix of id shapes.
+     *
+     * <p>This is a composite sort key rather than pairwise, ad-hoc branching:
+     * ids are first ordered by their non-digit prefix (everything before the
+     * trailing run of digits), then, within equal prefixes, by the trailing
+     * digits' numeric value (ids with no trailing digits at all sort first
+     * within their prefix group). Building the order this way guarantees
+     * transitivity by construction, unlike a pairwise comparator that special
+     * -cases "both share a prefix and both end in digits" and falls back to
+     * lexicographic comparison otherwise — that shape can produce cycles
+     * (e.g. {@code a2 < a10}, {@code a10 < a1x}, but {@code a1x < a2}), which
+     * {@link List#sort} detects and rejects with an {@code
+     * IllegalArgumentException} once enough elements are involved.
+     */
+    private static final Comparator<String> WORKER_ID_ORDER = Comparator
+            .comparing(ResultAggregator::prefixBeforeTrailingDigits)
+            .thenComparing(ResultAggregator::trailingDigitsAsBigInteger, Comparator.nullsFirst(Comparator.naturalOrder()));
+
     private final CoverageMergePort coverageMergePort;
 
     public ResultAggregator(CoverageMergePort coverageMergePort) {
@@ -72,7 +96,7 @@ public final class ResultAggregator {
         Objects.requireNonNull(projectPath, "projectPath must not be null");
 
         List<WorkerResult> deterministic = workerResults.stream()
-                .sorted(Comparator.comparing(result -> result.workerId().value(), Comparator.naturalOrder()))
+                .sorted(Comparator.comparing(result -> result.workerId().value(), WORKER_ID_ORDER))
                 .toList();
 
         List<CoverageReportReference> rawCoverageReports = deterministic.stream()
@@ -91,5 +115,38 @@ public final class ResultAggregator {
         }
 
         return new ExecutionSummary(deterministic, startedAt, finishedAt, mergedCoverageReport);
+    }
+
+    /**
+     * Returns the portion of {@code value} preceding its trailing run of
+     * digits (or the whole string, if it has none) — the first key of
+     * {@link #WORKER_ID_ORDER}.
+     */
+    private static String prefixBeforeTrailingDigits(String value) {
+        return value.substring(0, trailingDigitsStart(value));
+    }
+
+    /**
+     * Returns the trailing run of digits in {@code value} as a {@link
+     * BigInteger} (arbitrary precision, so no id can overflow it), or {@code
+     * null} if {@code value} has no trailing digits at all — the second key
+     * of {@link #WORKER_ID_ORDER}.
+     */
+    private static BigInteger trailingDigitsAsBigInteger(String value) {
+        int split = trailingDigitsStart(value);
+        return split < value.length() ? new BigInteger(value.substring(split)) : null;
+    }
+
+    /**
+     * Returns the index into {@code value} at which its trailing run of
+     * ASCII digits begins, or {@code value.length()} if it has no trailing
+     * digits at all.
+     */
+    private static int trailingDigitsStart(String value) {
+        int index = value.length();
+        while (index > 0 && Character.isDigit(value.charAt(index - 1))) {
+            index--;
+        }
+        return index;
     }
 }

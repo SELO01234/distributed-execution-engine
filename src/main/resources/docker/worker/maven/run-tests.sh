@@ -39,6 +39,22 @@ test_arg=$(IFS=,; echo "$*")
 # <jacoco.version> property in this project's own pom.xml, which pins the
 # org.jacoco.core/org.jacoco.report versions JacocoCoverageMergeAdapter uses
 # to read this exact .exec format back. If either changes, update the other.
-exec mvn --batch-mode --no-transfer-progress --fail-at-end \
+#
+# --offline: the host's ~/.m2 is now bind-mounted read-only (DockerWorkerAdapter
+# no longer allows a worker container to write into the invoking user's real
+# Maven cache — see DockerWorkerAdapter's Javadoc), so this run must not
+# attempt any network dependency/plugin-metadata resolution: that would either
+# fail outright against a read-only cache or, worse, silently retry over the
+# network on every single worker container. This assumes the project's
+# dependencies and plugins are already warm in the cache (true for a cache
+# that has ever built this project before) and is also a partial mitigation
+# for a separate, known, NOT fully fixed performance issue: every worker
+# container still runs a full "test" lifecycle (recompiling main+test
+# sources from scratch) rather than reusing a single shared compilation
+# across workers, which measured as the dominant cost of per-worker startup.
+# A full fix (compile once, bind-mount compiled output read-only into every
+# worker, run only the test-execution goal per container) was judged too
+# invasive for a targeted fix and is left for a follow-up change.
+exec mvn --offline --batch-mode --no-transfer-progress --fail-at-end \
     org.jacoco:jacoco-maven-plugin:0.8.15:prepare-agent \
     -Dtest="$test_arg" -DfailIfNoTests=true test

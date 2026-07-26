@@ -14,6 +14,7 @@ import com.github.dockerjava.core.DefaultDockerClientConfig;
 import com.github.dockerjava.core.DockerClientImpl;
 import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 import com.github.dockerjava.transport.DockerHttpClient;
+import org.setu.core.domain.CoverageReportReference;
 import org.setu.core.domain.ExecutionBatch;
 import org.setu.core.domain.FailureDetail;
 import org.setu.core.domain.ResourceProfile;
@@ -34,8 +35,10 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -82,20 +85,89 @@ import java.util.concurrent.atomic.AtomicReference;
  * Maven build state (compiled classes, annotation-processor output, Surefire
  * reports, etc.) is completely isolated from every other concurrently-running
  * worker — see {@link #runWorker} and {@link #createContainer}; and
- * {@link #DEFAULT_MAVEN_REPOSITORY_DIR} at {@value #CONTAINER_M2_DIR}, so a
- * warm local Maven cache is reused across runs instead of every container
- * re-downloading its dependencies. Before this per-worker {@code target/}
- * isolation existed, every container shared the same host {@code target/}
- * directory (via a single read-write bind of {@code projectPath}), so two
- * workers' concurrent {@code mvn test} processes could race on the same build
- * output — e.g. one worker regenerating {@code target/generated-test-sources}
- * at the exact moment another worker's {@code testCompile} expected it to
- * still be there — corrupting otherwise-unrelated workers' results. The image
- * named by {@link #workerImage} is expected to run whatever it is given on
- * its command line (the batch's {@link TestUnit#qualifiedName()} tokens, see
+ * {@link #DEFAULT_MAVEN_REPOSITORY_DIR} at {@value #CONTAINER_M2_DIR}, also
+ * mounted <b>read-only</b>, so a warm local Maven cache is reused across runs
+ * instead of every container re-downloading its dependencies, without any
+ * container being able to write into (and therefore poison, for every future
+ * host build, containerized or not) the invoking user's real Maven cache.
+ * Before this per-worker {@code target/} isolation existed, every container
+ * shared the same host {@code target/} directory (via a single read-write
+ * bind of {@code projectPath}), so two workers' concurrent {@code mvn test}
+ * processes could race on the same build output — e.g. one worker
+ * regenerating {@code target/generated-test-sources} at the exact moment
+ * another worker's {@code testCompile} expected it to still be there —
+ * corrupting otherwise-unrelated workers' results. The image named by
+ * {@link #workerImage} is expected to run whatever it is given on its command
+ * line (the batch's {@link TestUnit#qualifiedName()} tokens, see
  * {@link #buildCommand}) against the project mounted at
  * {@value #CONTAINER_PROJECT_DIR}; this adapter itself never inspects the
  * project's build tool or invokes it directly, only the worker image does.
+ *
+ * <p><b>The host project's {@code target/} directory is pre-created, not
+ * assumed to exist.</b> {@link #createContainer} layers the per-worker,
+ * read-write {@code target/} bind on top of the read-only {@code projectPath}
+ * bind above; Docker/runc can only create that nested mountpoint if it
+ * already exists inside the read-only parent, so on a fresh checkout or right
+ * after {@code mvn clean} (no {@code target/} directory at all) container
+ * creation would otherwise fail for every worker. {@link
+ * #ensureHostProjectTargetDirExists} creates an empty {@code target/} on the
+ * host first if it is missing — its contents are irrelevant, since the
+ * per-worker read-write bind fully occludes it inside the container.
+ *
+ * <p><b>Per-container resource ceilings.</b> Besides the CPU/memory ceiling
+ * described below, every container also gets a hard {@code
+ * HostConfig#withPidsLimit} (see {@link #MAX_PIDS_PER_WORKER}), so a
+ * fork-bomb-style test or malicious dependency cannot exhaust the Docker
+ * daemon's host-wide process table — CPU/memory caps alone do not bound
+ * process count. Every container is also created with {@code
+ * HostConfig#withNetworkMode} set to {@value #NETWORK_MODE_NONE} (see {@link
+ * #NETWORK_MODE_NONE}), so no worker has any outbound network access — a
+ * malicious test or compromised dependency cannot exfiltrate the read-only
+ * {@code ~/.m2} mount's credentials, or anything else, off the host. {@link
+ * #runWorker} additionally bounds how long it will wait
+ * for a container to exit (see {@link #WORKER_EXECUTION_TIMEOUT}); a worker
+ * that exceeds it is reported as a crashed {@link WorkerResult} and its
+ * container is force-killed by the same unconditional {@link
+ * #cleanupContainer} call every other worker's container goes through.
+ *
+ * <p><b>Crash-path cleanup on abnormal JVM termination.</b> A container id
+ * and per-worker temp directory are recorded (see {@link #activeContainerIds}/
+ * {@link #activeTempDirs}) as soon as each is created, and a JVM shutdown
+ * hook registered in the constructor force-removes/deletes whatever is still
+ * tracked at JVM exit — so a run interrupted by a genuine, JVM-observable
+ * termination request (Ctrl-C at an interactive console, or {@code SIGTERM}
+ * on Linux/macOS, both of which the JVM converts into a normal shutdown
+ * sequence that runs registered hooks) does not leak a container or
+ * bind-mounted temp directory with no reclamation path.
+ *
+ * <p><b>This cannot help against a hard kill</b> — {@code SIGKILL} on
+ * Linux/macOS, or the {@code TerminateProcess} Win32 API on Windows — because
+ * the OS tears the process down without giving the JVM any chance to run
+ * code at all; no shutdown hook can ever observe or react to it, on any
+ * platform. This is not a theoretical caveat: on Windows specifically, a
+ * plain console JVM process (no window handle) can, in practice, *only* be
+ * torn down this way — {@code taskkill} without {@code /F} against such a
+ * process fails outright with "This process can only be terminated
+ * forcefully (with /F option)" (verified directly against this adapter's own
+ * shutdown hook: {@code taskkill /F}, {@code Stop-Process -Force}, and Task
+ * Manager's "End task" are all {@code TerminateProcess} under the hood, and
+ * none of them ran the hook in testing, while the graceful, no-{@code /F}
+ * path simply refused to proceed). So an externally-initiated "kill the
+ * build-runner process" on Windows is overwhelmingly likely to be exactly
+ * this unobservable case, and containers/temp dirs left behind by it are an
+ * inherent JVM/OS limitation, not a bug in {@link #forceCleanupTrackedResources}
+ * or in when {@link #activeContainerIds}/{@link #activeTempDirs} get
+ * populated. A separate, narrower residual risk exists even on the genuine
+ * Ctrl-C/{@code SIGTERM} path this hook does handle: the hook runs on its own
+ * thread concurrently with whatever worker threads {@link #executor} still
+ * has in flight (shutdown does not wait for other threads, daemon or not,
+ * to finish before running hooks), so it is possible for {@link
+ * #forceCleanupTrackedResources} to force-remove a container or delete a temp
+ * directory while that worker's own thread is still reading Surefire/JaCoCo
+ * files out of it. Left as a known, accepted gap rather than fixed here:
+ * closing it would mean tracking and awaiting in-flight worker threads from
+ * the hook, which is a materially bigger change than a targeted fix to this
+ * already best-effort cleanup path.
  *
  * <p><b>Capacity pre-flight.</b> {@link #describeAvailableCapacity()} and
  * {@link #describePerWorkerCost()} let a caller estimate how many workers the
@@ -128,10 +200,17 @@ public final class DockerWorkerAdapter implements WorkerPort {
     public static final String DEFAULT_WORKER_IMAGE = "build-runner/worker:latest";
 
     /**
-     * Host directory bind-mounted into every container at {@value #CONTAINER_M2_DIR},
-     * so containers share the invoking user's local Maven repository cache
-     * instead of each starting cold. Matches the conventional {@code ~/.m2}
-     * location Maven itself uses on the host.
+     * Host directory bind-mounted <b>read-only</b> into every container at
+     * {@value #CONTAINER_M2_DIR}, so containers share the invoking user's
+     * local Maven repository cache instead of each starting cold. Matches the
+     * conventional {@code ~/.m2} location Maven itself uses on the host.
+     *
+     * <p>Read-only, deliberately: this is the user's real, shared Maven
+     * cache, not an isolated per-run copy. A worker container that could
+     * write into it could fill the host disk, exfiltrate credentials from
+     * {@code settings.xml}, or plant a poisoned artifact that a future,
+     * non-containerized build on the same host/user would later resolve and
+     * execute outside any sandbox.
      */
     public static final Path DEFAULT_MAVEN_REPOSITORY_DIR = Path.of(System.getProperty("user.home"), ".m2");
 
@@ -167,7 +246,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
      * image's labels happen to be present. If either value changes, update
      * the other.
      */
-    public static final int DEFAULT_PER_WORKER_CPU_CORES = 1;
+    public static final int DEFAULT_PER_WORKER_CPU_CORES = 2;
 
     /**
      * Fallback memory cost, in megabytes, assumed when the worker image
@@ -186,11 +265,78 @@ public final class DockerWorkerAdapter implements WorkerPort {
     private static final String CONTAINER_NAME_PREFIX = "build-runner-";
     private static final Duration LOG_STREAM_DRAIN_TIMEOUT = Duration.ofSeconds(5);
 
+    /**
+     * Hard ceiling on the number of processes/threads a single worker
+     * container's PID namespace may hold, enforced via {@code
+     * HostConfig#withPidsLimit} in {@link #createContainer}. Bounds a
+     * fork-bomb-style test or malicious dependency from exhausting the
+     * Docker daemon's host-wide process table — the CPU/memory ceiling
+     * enforced alongside it does not itself bound process count. Set well
+     * above what a legitimate multi-threaded Surefire/JVM test run needs
+     * (JVM threads, Maven's own process, any forked test JVMs) while still
+     * being a finite, hard ceiling rather than no ceiling at all.
+     */
+    private static final long MAX_PIDS_PER_WORKER = 512L;
+
+    /**
+     * {@code HostConfig#withNetworkMode} value applied to every worker
+     * container, disabling all networking (no interface beyond loopback, no
+     * DNS resolution) — see {@link #createContainer}. A normal {@code mvn
+     * test} run has no legitimate need for network access once dependencies
+     * are already resolved into the read-only {@link #DEFAULT_MAVEN_REPOSITORY_DIR}
+     * bind mount, and this adapter's worker image is already invoked with
+     * {@code --offline} (see {@code run-tests.sh}), confirming network access
+     * is not expected during test execution. Without this, containers default
+     * to Docker's {@code bridge} network mode — unrestricted outbound egress
+     * and working DNS — which would let a malicious test or compromised
+     * dependency read the (read-only, but still world-readable inside the
+     * container) {@code ~/.m2/settings.xml} and exfiltrate any repository
+     * credentials it holds over the network with a single {@code curl}/{@code
+     * wget} call. If a future worker catalog entry genuinely needs network
+     * access (e.g. integration tests hitting a local service), that should be
+     * a per-catalog-entry opt-in rather than a change to this default —
+     * tracked as a follow-up, not implemented here.
+     */
+    private static final String NETWORK_MODE_NONE = "none";
+
+    /**
+     * Hard wall-clock ceiling on a single worker's container run, from start
+     * to observed exit (see {@link #runWorker}). Guards against a hung or
+     * infinite-looping test holding its CPU/memory slice indefinitely and
+     * starving the rest of the run. On expiry, {@code
+     * WaitContainerResultCallback#awaitStatusCode(long, TimeUnit)} itself
+     * throws, which {@link #runWorker}'s catch-all turns into a crashed
+     * {@link WorkerResult}; the still-running container is then force-killed
+     * and removed by the unconditional {@link #cleanupContainer} call that
+     * always runs afterward, exactly as for every other crash path.
+     */
+    private static final Duration WORKER_EXECUTION_TIMEOUT = Duration.ofMinutes(30);
+
     private final DockerClient dockerClient;
     private final String workerImage;
     private final Executor executor;
     private final ResourceProfile explicitCost;
     private final AtomicLong workerSequence = new AtomicLong();
+
+    /**
+     * Ids of containers currently created/running for this adapter's run,
+     * added by {@link #runWorker} as soon as {@link #createContainer}
+     * returns (mirroring how {@link DockerContainerWorkerHandle} itself
+     * tracks a container id before creation can fail) and removed once that
+     * worker's normal {@link #cleanupContainer} call has run. Consulted only
+     * by the JVM shutdown hook registered in the constructor, so a container
+     * still tracked here at JVM exit — because the run was interrupted before
+     * its own normal cleanup path got a chance to run — gets force-removed
+     * rather than leaked.
+     */
+    private final Set<String> activeContainerIds = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Per-worker host temp directories currently in use for this adapter's
+     * run (see {@link #createWorkerTargetDir}), tracked and cleaned up the
+     * same way as {@link #activeContainerIds}, for the same reason.
+     */
+    private final Set<Path> activeTempDirs = ConcurrentHashMap.newKeySet();
 
     /**
      * Lazily computed, then cached for the lifetime of this adapter instance:
@@ -312,6 +458,15 @@ public final class DockerWorkerAdapter implements WorkerPort {
         this.workerImage = requireNonBlank(workerImage, "workerImage");
         this.executor = Objects.requireNonNull(executor, "executor must not be null");
         this.explicitCost = explicitCost;
+        // Best-effort net against leaking containers/temp dirs if the JVM is
+        // interrupted (Ctrl-C/SIGTERM) mid-run — see activeContainerIds/
+        // activeTempDirs and forceCleanupTrackedResources. Cannot help
+        // against a hard kill (SIGKILL/the OOM-killer on Linux/macOS,
+        // TerminateProcess on Windows — e.g. `taskkill /F`, `Stop-Process
+        // -Force`, Task Manager's "End task"), which no JVM shutdown hook can
+        // ever observe on any platform — see this class's Javadoc.
+        Runtime.getRuntime().addShutdownHook(new Thread(
+                this::forceCleanupTrackedResources, "docker-worker-adapter-shutdown-cleanup"));
     }
 
     /**
@@ -446,7 +601,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
 
         CompletableFuture
                 .supplyAsync(() -> runWorker(workerId, batch, projectPath, listener, handle), executor)
-                .whenComplete((result, error) -> completeHandle(handle, workerId, batch, listener, submittedAt, result, error));
+                .whenComplete((result, error) -> completeHandle(handle, workerId, batch, projectPath, listener, submittedAt, result, error));
 
         return handle;
     }
@@ -486,7 +641,10 @@ public final class DockerWorkerAdapter implements WorkerPort {
         WorkerResult result;
         try {
             workerTargetDir = createWorkerTargetDir(workerId);
+            activeTempDirs.add(workerTargetDir);
+            handle.workerTargetDirCreated(workerTargetDir);
             containerId = createContainer(workerId, batch, projectPath, workerTargetDir);
+            activeContainerIds.add(containerId);
             handle.containerCreated(containerId);
 
             dockerClient.startContainerCmd(containerId).exec();
@@ -495,7 +653,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
             logCallback = attachLogStream(containerId, workerId, listener);
             int exitCode = dockerClient.waitContainerCmd(containerId)
                     .exec(new WaitContainerResultCallback())
-                    .awaitStatusCode();
+                    .awaitStatusCode(WORKER_EXECUTION_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             drainLogStream(logCallback);
             logTail = logCallback.tailAsText();
 
@@ -505,7 +663,17 @@ public final class DockerWorkerAdapter implements WorkerPort {
                     handle.wasTerminationRequested(), listener);
         } catch (Exception e) {
             Duration duration = Duration.between(startedAt, Instant.now());
-            result = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(e));
+            // Even on this crash path, workerTargetDir may already hold
+            // legitimate partial coverage data (e.g. waitContainerCmd itself
+            // throwing, or timing out per WORKER_EXECUTION_TIMEOUT, after the
+            // container already exited and wrote jacoco.exec) — stage it
+            // through the same path WorkerBatchResultAssembler's own
+            // terminationRequested branch uses, rather than always reporting
+            // no coverage for this worker.
+            List<CoverageReportReference> coverageReports = workerTargetDir != null
+                    ? CoverageArtifactStaging.stage(workerId, listener, workerTargetDir, projectPath)
+                    : List.of();
+            result = WorkerResult.crashed(workerId, batch.id(), List.of(), coverageReports, duration, toFailureDetail(e));
         } finally {
             // Must run on every path, including an exception thrown between
             // attaching the log stream and observing the container's exit
@@ -514,9 +682,43 @@ public final class DockerWorkerAdapter implements WorkerPort {
             closeQuietly(logCallback);
         }
         cleanupContainer(containerId);
+        if (containerId != null) {
+            activeContainerIds.remove(containerId);
+        }
         TempDirectoryCleanup.deleteRecursivelyQuietly(workerTargetDir);
+        if (workerTargetDir != null) {
+            activeTempDirs.remove(workerTargetDir);
+        }
         WorkerEventListeners.safeEmit(listener, new WorkerEvent.Finished(workerId, Instant.now(), result));
         return result;
+    }
+
+    /**
+     * Best-effort cleanup invoked from the JVM shutdown hook registered in
+     * the constructor: force-removes every container and deletes every
+     * per-worker temp directory still tracked in {@link #activeContainerIds}/
+     * {@link #activeTempDirs} at JVM exit — i.e. whatever this run's normal
+     * {@link #runWorker} cleanup path never got a chance to reach because the
+     * JVM was interrupted first by a genuine, JVM-observable termination
+     * request (Ctrl-C at an interactive console, or {@code SIGTERM} on
+     * Linux/macOS). Cannot help against a hard kill (Linux/macOS {@code
+     * SIGKILL}/the OOM-killer, or Windows {@code TerminateProcess} — which,
+     * per this class's Javadoc, is in practice the *only* way an external
+     * caller can tear down a plain console JVM process on Windows), since
+     * none of those give the JVM any chance to run this or any other code;
+     * this only covers terminations the JVM gets a chance to react to.
+     */
+    private void forceCleanupTrackedResources() {
+        for (String containerId : activeContainerIds) {
+            try {
+                dockerClient.removeContainerCmd(containerId).withForce(true).withRemoveVolumes(true).exec();
+            } catch (RuntimeException e) {
+                // Best-effort JVM-shutdown cleanup only.
+            }
+        }
+        for (Path tempDir : activeTempDirs) {
+            TempDirectoryCleanup.deleteRecursivelyQuietly(tempDir);
+        }
     }
 
     /**
@@ -604,7 +806,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
      * synthesizes a crashed result instead of propagating the failure.
      */
     private void completeHandle(
-            DockerContainerWorkerHandle handle, WorkerId workerId, ExecutionBatch batch,
+            DockerContainerWorkerHandle handle, WorkerId workerId, ExecutionBatch batch, Path projectPath,
             WorkerEventListener listener, Instant submittedAt, WorkerResult result, Throwable error
     ) {
         if (error == null) {
@@ -615,7 +817,18 @@ public final class DockerWorkerAdapter implements WorkerPort {
                 ? error.getCause()
                 : error;
         Duration duration = Duration.between(submittedAt, Instant.now());
-        WorkerResult crashed = WorkerResult.crashed(workerId, batch.id(), List.of(), duration, toFailureDetail(cause));
+        // handle.workerTargetDir() reflects whatever runWorker had already
+        // recorded (via workerTargetDirCreated) before whatever escaped it
+        // here — e.g. an Error rather than an Exception, which runWorker's
+        // own catch does not intercept. If the directory was created, it may
+        // already hold legitimate partial coverage data, same as the crash
+        // path inside runWorker's own catch block; only fall back to no
+        // coverage when it was never created at all.
+        Path workerTargetDir = handle.workerTargetDir();
+        List<CoverageReportReference> coverageReports = workerTargetDir != null
+                ? CoverageArtifactStaging.stage(workerId, listener, workerTargetDir, projectPath)
+                : List.of();
+        WorkerResult crashed = WorkerResult.crashed(workerId, batch.id(), List.of(), coverageReports, duration, toFailureDetail(cause));
         // Complete the future before emitting the Finished event, not after:
         // WorkerHandle#result()'s contract requires it to always complete
         // with a value, and a listener throwing something broader than a
@@ -644,6 +857,7 @@ public final class DockerWorkerAdapter implements WorkerPort {
      *                        target/} directory
      */
     private String createContainer(WorkerId workerId, ExecutionBatch batch, Path projectPath, Path workerTargetDir) {
+        ensureHostProjectTargetDirExists(projectPath);
         ResourceProfile perWorkerCost = describePerWorkerCost();
         HostConfig hostConfig = HostConfig.newHostConfig()
                 .withBinds(
@@ -654,9 +868,14 @@ public final class DockerWorkerAdapter implements WorkerPort {
                         new Bind(
                                 workerTargetDir.toAbsolutePath().normalize().toString(),
                                 new Volume(CONTAINER_PROJECT_DIR + "/target")),
-                        new Bind(DEFAULT_MAVEN_REPOSITORY_DIR.toString(), new Volume(CONTAINER_M2_DIR)))
+                        new Bind(
+                                DEFAULT_MAVEN_REPOSITORY_DIR.toString(),
+                                new Volume(CONTAINER_M2_DIR),
+                                AccessMode.ro))
                 .withNanoCPUs(perWorkerCost.cpuCores() * NANO_CPUS_PER_CORE)
-                .withMemory(perWorkerCost.memoryBytes());
+                .withMemory(perWorkerCost.memoryBytes())
+                .withPidsLimit(MAX_PIDS_PER_WORKER)
+                .withNetworkMode(NETWORK_MODE_NONE);
         CreateContainerResponse response = dockerClient.createContainerCmd(workerImage)
                 .withName(CONTAINER_NAME_PREFIX + workerId.value())
                 .withCmd(buildCommand(batch))
@@ -664,6 +883,38 @@ public final class DockerWorkerAdapter implements WorkerPort {
                 .withHostConfig(hostConfig)
                 .exec();
         return response.getId();
+    }
+
+    /**
+     * Ensures the host project's own {@code target/} subdirectory exists
+     * before this worker's container is created. {@link #createContainer}
+     * binds {@code projectPath} read-only at {@value #CONTAINER_PROJECT_DIR}
+     * and then layers {@code workerTargetDir} read-write on top of {@code
+     * <CONTAINER_PROJECT_DIR>/target} — but Docker/runc can only create that
+     * nested mountpoint if it already exists inside the read-only parent. On
+     * a fresh checkout or right after {@code mvn clean} (no host {@code
+     * target/} directory at all), container creation would otherwise fail
+     * for every worker with an OCI runtime "read-only file system" error,
+     * defeating this tool's entire purpose. The pre-created directory's
+     * contents (if any) are irrelevant: the per-worker read-write bind fully
+     * occludes it inside the container.
+     *
+     * @throws UncheckedIOException if the directory could not be created
+     *                               (e.g. the host project directory is
+     *                               itself unwritable); caught by {@link
+     *                               #runWorker}'s catch-all like every other
+     *                               container-creation failure and reported
+     *                               as a worker crash
+     */
+    private static void ensureHostProjectTargetDirExists(Path projectPath) {
+        Path hostTargetDir = projectPath.toAbsolutePath().normalize().resolve("target");
+        try {
+            Files.createDirectories(hostTargetDir);
+        } catch (IOException e) {
+            throw new UncheckedIOException(
+                    "failed to ensure the host project's target/ directory exists at " + hostTargetDir
+                            + " (required as a bind-mount point before container creation)", e);
+        }
     }
 
     /**

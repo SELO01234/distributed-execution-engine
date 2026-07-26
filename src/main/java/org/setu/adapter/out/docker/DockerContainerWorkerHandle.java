@@ -6,6 +6,7 @@ import org.setu.core.domain.WorkerId;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.ports.out.WorkerPort;
 
+import java.nio.file.Path;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,6 +50,7 @@ final class DockerContainerWorkerHandle implements WorkerPort.WorkerHandle {
     private final AtomicBoolean terminateRequested = new AtomicBoolean(false);
     private final AtomicBoolean stopIssued = new AtomicBoolean(false);
     private volatile String containerId;
+    private volatile Path workerTargetDir;
 
     DockerContainerWorkerHandle(DockerClient dockerClient, WorkerId workerId, BatchId batchId) {
         this.dockerClient = Objects.requireNonNull(dockerClient, "dockerClient must not be null");
@@ -95,6 +97,31 @@ final class DockerContainerWorkerHandle implements WorkerPort.WorkerHandle {
         if (terminateRequested.get()) {
             issueStopIfNeeded();
         }
+    }
+
+    /**
+     * Records this worker's per-worker host temp directory (see {@code
+     * DockerWorkerAdapter#createWorkerTargetDir}) as soon as {@link
+     * DockerWorkerAdapter#runWorker} creates it — before container creation
+     * is even attempted, mirroring {@link #containerCreated}'s "track before
+     * it can fail" pattern. Read back by {@link DockerWorkerAdapter
+     * #completeHandle} so that even a worker outcome reached via an
+     * exceptional path {@code runWorker} itself never caught (e.g. an {@link
+     * Error} rather than an {@link Exception}) can still stage whatever
+     * partial coverage data this directory holds, instead of always
+     * reporting none for that crash path.
+     */
+    void workerTargetDirCreated(Path workerTargetDir) {
+        this.workerTargetDir = Objects.requireNonNull(workerTargetDir, "workerTargetDir must not be null");
+    }
+
+    /**
+     * @return this worker's per-worker host temp directory, or {@code null}
+     * if {@link #workerTargetDirCreated} was never called (e.g. the worker
+     * failed before even creating one)
+     */
+    Path workerTargetDir() {
+        return workerTargetDir;
     }
 
     @Override

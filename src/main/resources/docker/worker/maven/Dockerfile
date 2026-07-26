@@ -31,7 +31,19 @@ FROM maven:3.9.9-eclipse-temurin-${JAVA_VERSION}
 # them), DockerWorkerAdapter falls back to its own
 # DEFAULT_PER_WORKER_CPU_CORES / DEFAULT_PER_WORKER_MEMORY_MB constants —
 # those constants must be kept equal to the values below, and vice versa.
-LABEL org.setu.worker.cpu-cores="1"
+#
+# cpu-cores raised from 1 to 2 (2026-07-26, performance-critic finding): a
+# 1-core cap was measured pegging the container at 89-104% of its cap during
+# the compile/JVM-bootstrap phase (which is CPU-bound), producing a ~66-67%
+# startup-overhead ratio, while host aggregate CPU stayed under 25% even at
+# N=4 workers on a 16-core host — i.e. the cap was starving workers on a host
+# with cores to spare. Raising this proportionally lowers
+# ExecutionOrchestrator#verifyCapacity's computed max-feasible-worker count
+# for a given host (fewer, better-resourced workers) — that is the intended
+# tradeoff, not a bug. memory-mb is left unchanged: measured RAM usage peaked
+# at only ~36% of the 1024 MB cap, so it has headroom too but no evidence
+# required raising it.
+LABEL org.setu.worker.cpu-cores="2"
 LABEL org.setu.worker.memory-mb="1024"
 
 # Keeps Maven's own JVM heap comfortably under the 1024 MB container memory

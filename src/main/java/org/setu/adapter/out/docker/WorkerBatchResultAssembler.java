@@ -32,14 +32,20 @@ import java.util.Optional;
  * on every path <b>reached by {@link #buildResult} itself</b>, including its
  * {@code terminationRequested} branch, since even a worker stopped early may
  * have produced partial, still-legitimate coverage data for whatever tests it
- * ran before being told to stop. This does <b>not</b> cover every way a
- * {@code WorkerResult} can end up crashed: {@link DockerWorkerAdapter#runWorker}'s
- * own outer {@code catch (Exception e)} — reached when, for example, {@code
- * waitContainerCmd} itself throws after the container has already exited —
- * builds its crashed result directly via {@link WorkerResult#crashed} and
- * never reaches this class at all, so any partial coverage data a worker
- * produced before that kind of failure is currently dropped. That gap is a
- * known limitation, not something this class can fix from the outside.
+ * ran before being told to stop. This class only ever sees the path where
+ * {@link DockerWorkerAdapter#runWorker} reaches its normal, no-exception
+ * assembly call — a crash that escapes {@code runWorker} entirely (its own
+ * outer {@code catch (Exception e)}, e.g. {@code waitContainerCmd} itself
+ * throwing after the container has already exited, or {@code
+ * DockerWorkerAdapter#completeHandle}'s exceptional branch for an {@code
+ * Error} that escapes {@code runWorker} altogether) never reaches this class
+ * at all — but that is no longer a coverage-dropping gap: both of those
+ * crash paths now call {@link CoverageArtifactStaging#stage} directly
+ * themselves whenever a {@code workerTargetDir} was already created, mirroring
+ * this class's own {@code terminationRequested} branch, so a worker's partial
+ * coverage data is staged consistently regardless of which of the three paths
+ * (this class, {@code runWorker}'s catch, or {@code completeHandle}'s error
+ * branch) ends up building its crashed {@link WorkerResult}.
  *
  * <p><b>Per-test result granularity.</b> {@link #buildResult} prefers each of
  * the batch's classes' real Surefire XML report (see {@link SurefireReportReader})
