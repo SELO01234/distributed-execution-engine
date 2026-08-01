@@ -20,6 +20,30 @@ public record TestUnitId(String value) {
         }
     }
 
+    /**
+     * Collapses a possibly method-level id down to its class-level id.
+     *
+     * <p>As documented on {@link #value}, an id may optionally carry a
+     * {@code #methodName} suffix — the shape produced by {@link
+     * TestUnit#qualifiedName()} for method-level units. History and
+     * scheduling (see {@code core.service.scheduling.HistoricalDurationStrategy})
+     * operate purely at class granularity: a {@link TestUnit}'s id, as minted
+     * by discovery, is always class-level. But {@code TestResult}s recorded
+     * from a real worker run are frequently reported at method granularity
+     * instead — one result per test method, for granular console detail —
+     * so before such results can be looked up or recorded against a
+     * class-level id, they must first be collapsed back down with this
+     * method.
+     *
+     * @return this id unchanged if it carries no {@code #method} suffix,
+     * otherwise a new {@code TestUnitId} containing only the part before
+     * the first {@code '#'}
+     */
+    public TestUnitId classLevelId() {
+        int hashIndex = value.indexOf('#');
+        return hashIndex < 0 ? this : new TestUnitId(value.substring(0, hashIndex));
+    }
+
     @Override
     public String toString() {
         return value;

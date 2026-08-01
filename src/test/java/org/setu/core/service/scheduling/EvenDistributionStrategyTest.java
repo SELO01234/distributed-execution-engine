@@ -20,7 +20,7 @@ class EvenDistributionStrategyTest {
     void splitsEvenlyWhenTestCountIsAMultipleOfWorkerCount() {
         List<TestUnit> units = testUnits(6);
 
-        List<ExecutionBatch> batches = strategy.schedule(units, 3);
+        List<ExecutionBatch> batches = strategy.schedule(units, 3, "test-project");
 
         assertEquals(3, batches.size());
         for (ExecutionBatch batch : batches) {
@@ -33,7 +33,7 @@ class EvenDistributionStrategyTest {
     void distributesTheRemainderAcrossBatchesRatherThanOneOversizedBatch() {
         List<TestUnit> units = testUnits(5);
 
-        List<ExecutionBatch> batches = strategy.schedule(units, 2);
+        List<ExecutionBatch> batches = strategy.schedule(units, 2, "test-project");
 
         assertEquals(2, batches.size());
         List<Integer> sizes = batches.stream().map(ExecutionBatch::size).sorted().toList();
@@ -46,7 +46,7 @@ class EvenDistributionStrategyTest {
     void capsBatchCountAtTheNumberOfTestUnitsWhenWorkersOutnumberTests() {
         List<TestUnit> units = testUnits(3);
 
-        List<ExecutionBatch> batches = strategy.schedule(units, 10);
+        List<ExecutionBatch> batches = strategy.schedule(units, 10, "test-project");
 
         assertEquals(3, batches.size());
         for (ExecutionBatch batch : batches) {
@@ -57,13 +57,19 @@ class EvenDistributionStrategyTest {
 
     @Test
     void rejectsEmptyTestUnitList() {
-        assertThrows(IllegalArgumentException.class, () -> strategy.schedule(List.of(), 3));
+        assertThrows(IllegalArgumentException.class, () -> strategy.schedule(List.of(), 3, "test-project"));
     }
 
     @Test
     void rejectsNonPositiveWorkerCount() {
         List<TestUnit> units = testUnits(2);
-        assertThrows(IllegalArgumentException.class, () -> strategy.schedule(units, 0));
+        assertThrows(IllegalArgumentException.class, () -> strategy.schedule(units, 0, "test-project"));
+    }
+
+    @Test
+    void rejectsNullProjectKey() {
+        List<TestUnit> units = testUnits(2);
+        assertThrows(NullPointerException.class, () -> strategy.schedule(units, 2, null));
     }
 
     /** Every input unit appears in exactly one output batch, with none lost or duplicated. */

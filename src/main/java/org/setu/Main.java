@@ -3,12 +3,14 @@ package org.setu;
 import com.github.dockerjava.api.DockerClient;
 import org.setu.adapter.in.cli.BuildRunnerCommand;
 import org.setu.adapter.in.cli.RunExecutionUseCaseFactory;
+import org.setu.adapter.out.config.HistoryDatabaseConfig;
 import org.setu.adapter.out.config.WorkerCatalog;
 import org.setu.adapter.out.config.WorkerCatalogLoader;
 import org.setu.adapter.out.console.ConsoleRenderingAdapter;
 import org.setu.adapter.out.coverage.JacocoCoverageMergeAdapter;
 import org.setu.adapter.out.docker.DockerWorkerAdapter;
 import org.setu.adapter.out.docker.DockerWorkerImageProvisioner;
+import org.setu.adapter.out.history.PostgresTestHistoryAdapter;
 import org.setu.adapter.out.maven.MavenProjectAnalysisAdapter;
 import org.setu.adapter.out.maven.MavenTestDiscoveryAdapter;
 import org.setu.core.domain.ProjectMetadata;
@@ -17,12 +19,16 @@ import org.setu.core.ports.out.CoverageMergePort;
 import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
 import org.setu.core.ports.out.TestDiscoveryPort;
+import org.setu.core.ports.out.TestHistoryPort;
 import org.setu.core.ports.out.WorkerPort;
 import org.setu.core.service.ExecutionOrchestrator;
 import org.setu.core.service.ResultAggregator;
 import org.setu.core.service.SchedulingEngine;
 import org.setu.core.service.WorkerManager;
+import org.setu.core.service.history.NoOpTestHistoryPort;
 import org.setu.core.service.scheduling.EvenDistributionStrategy;
+import org.setu.core.service.scheduling.HistoricalDurationStrategy;
+import org.setu.core.service.scheduling.SchedulingStrategy;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -126,8 +132,11 @@ public final class Main {
      *                    RunExecutionUseCaseFactory#create})
      * @param configPath  a worker catalog config file to resolve {@code
      *                    runner}'s worker image/resources from (see {@link
-     *                    #resolveWorkerPort}), or {@code null} to use this
-     *                    runner's bundled default image
+     *                    #resolveWorkerPort}) and, independently, this run's
+     *                    history database from (see {@link
+     *                    #resolveSchedulingComponents}), or {@code null} to
+     *                    use this runner's bundled default image and even
+     *                    distribution scheduling
      * @throws org.setu.core.domain.exception.ProjectAnalysisException if
      *                    {@code projectPath} is not a valid Maven project
      */
@@ -140,12 +149,19 @@ public final class Main {
         ProjectMetadata projectMetadata = projectAnalysisPort.analyze(projectPath);
         String detectedJavaVersion = projectMetadata.attributes().get(JAVA_VERSION_ATTRIBUTE);
 
-        WorkerPort workerPort = resolveWorkerPort(dockerClient, provisioner, runner, detectedJavaVersion, configPath);
+        // Loaded once and reused by both resolveWorkerPort (worker image/
+        // resources) and resolveSchedulingComponents (history DB, if any) —
+        // the two are unrelated slices of the same catalog file, so parsing
+        // it twice would be pure waste, not decoupling.
+        WorkerCatalog catalog = configPath != null ? new WorkerCatalogLoader().load(configPath) : null;
+
+        WorkerPort workerPort = resolveWorkerPort(dockerClient, provisioner, runner, detectedJavaVersion, catalog);
 
         TestDiscoveryPort testDiscoveryPort = new MavenTestDiscoveryAdapter();
         ReportingPort reportingPort = new ConsoleRenderingAdapter();
 
-        SchedulingEngine schedulingEngine = new SchedulingEngine(new EvenDistributionStrategy());
+        SchedulingComponents schedulingComponents = resolveSchedulingComponents(catalog);
+        SchedulingEngine schedulingEngine = new SchedulingEngine(schedulingComponents.strategy());
         WorkerManager workerManager = new WorkerManager(workerPort);
         CoverageMergePort coverageMergePort = new JacocoCoverageMergeAdapter();
         ResultAggregator resultAggregator = new ResultAggregator(coverageMergePort);
@@ -156,36 +172,80 @@ public final class Main {
                 schedulingEngine,
                 workerManager,
                 resultAggregator,
-                reportingPort
+                reportingPort,
+                schedulingComponents.testHistoryPort()
         );
+    }
+
+    /**
+     * The {@link SchedulingStrategy} and {@link TestHistoryPort} this
+     * composition root wires together — always as a matched pair (see
+     * {@link #resolveSchedulingComponents}), so {@link ExecutionOrchestrator}
+     * can never end up with a {@link HistoricalDurationStrategy} whose
+     * {@link TestHistoryPort} is a {@link NoOpTestHistoryPort}, or vice versa.
+     */
+    private record SchedulingComponents(SchedulingStrategy strategy, TestHistoryPort testHistoryPort) {
+    }
+
+    /**
+     * Selects the scheduling strategy (and its matching {@link TestHistoryPort})
+     * this run should use, based solely on whether {@code catalog} declares a
+     * {@code history} block — never on anything project-specific, since which
+     * strategy to run is a composition-root/config concern, while the
+     * per-project {@code projectKey} that scopes a historical lookup is
+     * derived later, per run, inside {@link ExecutionOrchestrator}.
+     *
+     * <p>When {@code history} is configured, {@link PostgresTestHistoryAdapter}'s
+     * constructor itself verifies connectivity and initializes its schema —
+     * so an unreachable or misconfigured database fails this call immediately,
+     * before any test is discovered or run, exactly like a bad worker catalog
+     * already fails {@link #resolveWorkerPort} today. There is deliberately no
+     * fallback-with-a-warning path here: a configured-but-broken history DB is
+     * a configuration error, not a degraded-mode condition.
+     *
+     * @param catalog the loaded worker catalog, or {@code null} if no
+     *                {@code --config} was supplied at all (in which case there
+     *                is by definition no {@code history} block either)
+     * @return the strategy/port pair to wire into this run's
+     * {@link SchedulingEngine} and {@link ExecutionOrchestrator}
+     */
+    private static SchedulingComponents resolveSchedulingComponents(WorkerCatalog catalog) {
+        HistoryDatabaseConfig historyConfig = catalog != null ? catalog.history() : null;
+        if (historyConfig == null) {
+            return new SchedulingComponents(new EvenDistributionStrategy(), new NoOpTestHistoryPort());
+        }
+        TestHistoryPort testHistoryPort = new PostgresTestHistoryAdapter(historyConfig);
+        return new SchedulingComponents(new HistoricalDurationStrategy(testHistoryPort), testHistoryPort);
     }
 
     /**
      * Resolves which worker image (and, optionally, explicit resource cost)
      * to run {@code runner}'s workers from.
      *
-     * <p>If {@code configPath} is given and its catalog covers {@code
-     * runner}, {@link WorkerCatalogLoader#resolveForJavaVersion} selects a
-     * runtime whose declared {@code version} matches {@code
-     * detectedJavaVersion} in preference to the catalog's {@code default}
-     * flag, falling back to the catalog's marked default when nothing
-     * matches (or no version was detected) — that entry's image is pulled
-     * from its registry (rather than built from a bundled Dockerfile — no
-     * build context exists for an externally-supplied image) and used, with
-     * an explicit {@link org.setu.core.domain.ResourceProfile} if the entry
-     * declared one. Otherwise (no config, or the catalog doesn't cover this
-     * runner) falls back to the bundled worker image, built for {@code
-     * detectedJavaVersion} (or {@link DockerWorkerImageProvisioner#DEFAULT_JAVA_VERSION}
-     * if none was detected) on first use, with cost derived from its Docker
-     * labels.
+     * <p>If {@code catalog} is given and covers {@code runner}, {@link
+     * WorkerCatalogLoader#resolveForJavaVersion} selects a runtime whose
+     * declared {@code version} matches {@code detectedJavaVersion} in
+     * preference to the catalog's {@code default} flag, falling back to the
+     * catalog's marked default when nothing matches (or no version was
+     * detected) — that entry's image is pulled from its registry (rather
+     * than built from a bundled Dockerfile — no build context exists for an
+     * externally-supplied image) and used, with an explicit {@link
+     * org.setu.core.domain.ResourceProfile} if the entry declared one.
+     * Otherwise (no catalog, or the catalog doesn't cover this runner) falls
+     * back to the bundled worker image, built for {@code detectedJavaVersion}
+     * (or {@link DockerWorkerImageProvisioner#DEFAULT_JAVA_VERSION} if none
+     * was detected) on first use, with cost derived from its Docker labels.
+     *
+     * @param catalog the already-loaded worker catalog (see {@link
+     *                #buildUseCase}), or {@code null} if no {@code --config}
+     *                was supplied
      */
     private static WorkerPort resolveWorkerPort(
             DockerClient dockerClient, DockerWorkerImageProvisioner provisioner, String runner,
-            String detectedJavaVersion, Path configPath
+            String detectedJavaVersion, WorkerCatalog catalog
     ) {
-        if (configPath != null) {
+        if (catalog != null) {
             WorkerCatalogLoader catalogLoader = new WorkerCatalogLoader();
-            WorkerCatalog catalog = catalogLoader.load(configPath);
             Optional<WorkerCatalogLoader.ResolvedRuntime> resolved = catalogLoader.resolveForJavaVersion(
                     catalog,
                     runner,

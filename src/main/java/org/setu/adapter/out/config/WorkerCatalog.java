@@ -22,10 +22,22 @@ import java.util.List;
  * project's compiler configuration does not enable) so record binding works
  * regardless of compiler settings.
  *
+ * <p>{@code history} is an independent, optional block alongside
+ * {@code runners} describing the central history database consulted by
+ * {@code core.service.scheduling.HistoricalDurationStrategy}. It has no
+ * relationship to {@code runners} beyond living in the same file — most
+ * catalogs are expected to omit it entirely, in which case build-runner
+ * falls back to even distribution with no DB involved (see
+ * {@code core.service.history.NoOpTestHistoryPort}).
+ *
  * @param runners the runner types this catalog describes; never {@code null},
  *                empty if the file declares none
+ * @param history the central history database's connection details, or
+ *                {@code null} if the file declares no {@code history:} block
  */
-public record WorkerCatalog(@JsonProperty("runners") List<RunnerCatalogEntry> runners) {
+public record WorkerCatalog(
+        @JsonProperty("runners") List<RunnerCatalogEntry> runners,
+        @JsonProperty("history") HistoryDatabaseConfig history) {
 
     @JsonCreator
     public WorkerCatalog {

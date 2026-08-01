@@ -34,9 +34,12 @@ public final class SchedulingEngine {
      *                   empty (callers should short-circuit before calling
      *                   this when a project genuinely has no tests)
      * @param maxWorkers the maximum number of workers available; at least 1
+     * @param projectKey the opaque, caller-derived identifier scoping this
+     *                   scheduling decision to a single project, passed
+     *                   through unchanged to the configured strategy
      * @return the resulting execution batches
      */
-    public List<ExecutionBatch> createBatches(List<TestUnit> testUnits, int maxWorkers) {
+    public List<ExecutionBatch> createBatches(List<TestUnit> testUnits, int maxWorkers, String projectKey) {
         Objects.requireNonNull(testUnits, "testUnits must not be null");
         if (testUnits.isEmpty()) {
             throw new IllegalArgumentException("testUnits must not be empty");
@@ -44,6 +47,7 @@ public final class SchedulingEngine {
         if (maxWorkers < 1) {
             throw new IllegalArgumentException("maxWorkers must be at least 1");
         }
-        return strategy.schedule(testUnits, maxWorkers);
+        Objects.requireNonNull(projectKey, "projectKey must not be null");
+        return strategy.schedule(testUnits, maxWorkers, projectKey);
     }
 }

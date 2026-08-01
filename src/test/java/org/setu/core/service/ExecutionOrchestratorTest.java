@@ -17,7 +17,9 @@ import org.setu.core.domain.exception.InsufficientCapacityException;
 import org.setu.core.ports.out.CoverageMergePort;
 import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
+import org.setu.core.ports.out.TestHistoryPort;
 import org.setu.core.ports.out.WorkerPort;
+import org.setu.core.service.history.NoOpTestHistoryPort;
 import org.setu.core.service.scheduling.EvenDistributionStrategy;
 
 import java.nio.file.Path;
@@ -49,6 +51,13 @@ class ExecutionOrchestratorTest {
     private static final CoverageMergePort NO_OP_COVERAGE_MERGE_PORT =
             (rawReports, classesDirectory, projectRoot) -> Optional.empty();
 
+    /**
+     * Used by every test that isn't specifically exercising history
+     * recording — a real no-op implementation rather than a mock, since most
+     * of these tests have no assertions to make about it.
+     */
+    private static final TestHistoryPort NO_OP_TEST_HISTORY_PORT = new NoOpTestHistoryPort();
+
     @Test
     void shortCircuitsWithAnEmptySuccessfulSummaryWhenNoTestsAreDiscovered() {
         List<ExecutionBatch> submittedBatches = new ArrayList<>();
@@ -64,7 +73,8 @@ class ExecutionOrchestratorTest {
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
                 new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
-                reportingPort
+                reportingPort,
+                NO_OP_TEST_HISTORY_PORT
         );
 
         ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 4));
@@ -97,7 +107,8 @@ class ExecutionOrchestratorTest {
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
                 new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
-                reportingPort
+                reportingPort,
+                NO_OP_TEST_HISTORY_PORT
         );
 
         ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 2));
@@ -129,7 +140,8 @@ class ExecutionOrchestratorTest {
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
                 new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
-                reportingPort
+                reportingPort,
+                NO_OP_TEST_HISTORY_PORT
         );
 
         InsufficientCapacityException exception = assertThrows(InsufficientCapacityException.class,
@@ -165,7 +177,8 @@ class ExecutionOrchestratorTest {
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
                 new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
-                reportingPort
+                reportingPort,
+                NO_OP_TEST_HISTORY_PORT
         );
 
         ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 7));
@@ -200,7 +213,8 @@ class ExecutionOrchestratorTest {
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
                 new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
-                new RecordingReportingPort()
+                new RecordingReportingPort(),
+                NO_OP_TEST_HISTORY_PORT
         );
 
         ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 9));
@@ -230,7 +244,8 @@ class ExecutionOrchestratorTest {
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
                 new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
-                new RecordingReportingPort()
+                new RecordingReportingPort(),
+                NO_OP_TEST_HISTORY_PORT
         );
 
         InsufficientCapacityException exception = assertThrows(InsufficientCapacityException.class,
@@ -261,13 +276,117 @@ class ExecutionOrchestratorTest {
                 new SchedulingEngine(new EvenDistributionStrategy()),
                 new WorkerManager(workerPort),
                 new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
-                reportingPort
+                reportingPort,
+                NO_OP_TEST_HISTORY_PORT
         );
 
         ExecutionSummary summary = orchestrator.run(ExecutionRequest.of(Path.of("."), 2));
 
         assertEquals(1, summary.totalTests());
         assertTrue(summary.isSuccessful());
+    }
+
+    @Test
+    void recordsFlattenedTestResultsToHistoryAfterASuccessfulRun() {
+        TestUnit unitA = TestUnit.ofClass(new TestUnitId("org.example.ATest"), "org.example.ATest");
+        TestUnit unitB = TestUnit.ofClass(new TestUnitId("org.example.BTest"), "org.example.BTest");
+        Path projectPath = Path.of(".");
+
+        WorkerPort workerPort = stubbedCapacityPort((batch, path, listener) -> {
+            WorkerId workerId = new WorkerId("worker-" + batch.id().value());
+            List<TestResult> testResults = batch.testUnits().stream()
+                    .map(unit -> TestResult.passed(unit.id(), Duration.ofMillis(1)))
+                    .toList();
+            WorkerResult result = WorkerResult.completed(workerId, batch.id(), testResults, List.of(), Duration.ofMillis(1));
+            return handle(workerId, batch.id(), result);
+        });
+        TestHistoryPort testHistoryPort = mock(TestHistoryPort.class);
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                path -> ProjectMetadata.of(path, "maven"),
+                metadata -> List.of(unitA, unitB),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
+                new RecordingReportingPort(),
+                testHistoryPort
+        );
+
+        orchestrator.run(ExecutionRequest.of(projectPath, 2));
+
+        // ProjectMetadata.of(...) carries no attributes, so projectKeyOf(...)
+        // falls back to the absolute, normalized project path -- see
+        // ExecutionOrchestrator#projectKeyOf.
+        String expectedProjectKey = projectPath.toAbsolutePath().normalize().toString();
+        List<TestResult> expectedResults = List.of(
+                TestResult.passed(unitA.id(), Duration.ofMillis(1)),
+                TestResult.passed(unitB.id(), Duration.ofMillis(1)));
+        verify(testHistoryPort).recordResults(expectedProjectKey, expectedResults);
+    }
+
+    @Test
+    void aggregatesMethodLevelResultsFromASingleClassBeforeRecordingThemToHistory() {
+        // Regression test for the granularity mismatch bug: a real worker
+        // (via WorkerBatchResultAssembler) reports one TestResult per test
+        // method, not per class, whenever a Surefire report is available.
+        // History must still be recorded at class granularity so
+        // HistoricalDurationStrategy's class-level lookups can ever match.
+        TestUnit unit = TestUnit.ofClass(new TestUnitId("org.example.ATest"), "org.example.ATest");
+        Path projectPath = Path.of(".");
+
+        WorkerPort workerPort = stubbedCapacityPort((batch, path, listener) -> {
+            WorkerId workerId = new WorkerId("worker-" + batch.id().value());
+            List<TestResult> methodLevelResults = List.of(
+                    TestResult.passed(new TestUnitId("org.example.ATest#methodOne"), Duration.ofMillis(3)),
+                    TestResult.passed(new TestUnitId("org.example.ATest#methodTwo"), Duration.ofMillis(4)));
+            WorkerResult result =
+                    WorkerResult.completed(workerId, batch.id(), methodLevelResults, List.of(), Duration.ofMillis(7));
+            return handle(workerId, batch.id(), result);
+        });
+        TestHistoryPort testHistoryPort = mock(TestHistoryPort.class);
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                path -> ProjectMetadata.of(path, "maven"),
+                metadata -> List.of(unit),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
+                new RecordingReportingPort(),
+                testHistoryPort
+        );
+
+        orchestrator.run(ExecutionRequest.of(projectPath, 2));
+
+        String expectedProjectKey = projectPath.toAbsolutePath().normalize().toString();
+        List<TestResult> expectedAggregatedResults = List.of(
+                TestResult.passed(new TestUnitId("org.example.ATest"), Duration.ofMillis(7)));
+        verify(testHistoryPort).recordResults(expectedProjectKey, expectedAggregatedResults);
+    }
+
+    @Test
+    void recordsAnEmptyResultListToHistoryWhenNoTestsAreDiscovered() {
+        Path projectPath = Path.of(".");
+        WorkerPort workerPort = stubbedCapacityPort((batch, path, listener) -> {
+            throw new AssertionError("no batch should ever be submitted when there are no tests");
+        });
+        TestHistoryPort testHistoryPort = mock(TestHistoryPort.class);
+
+        ExecutionOrchestrator orchestrator = new ExecutionOrchestrator(
+                path -> ProjectMetadata.of(path, "maven"),
+                metadata -> List.of(),
+                new SchedulingEngine(new EvenDistributionStrategy()),
+                new WorkerManager(workerPort),
+                new ResultAggregator(NO_OP_COVERAGE_MERGE_PORT),
+                new RecordingReportingPort(),
+                testHistoryPort
+        );
+
+        orchestrator.run(ExecutionRequest.of(projectPath, 4));
+
+        // Recording must still happen -- with an empty list, not be skipped
+        // entirely -- even when there were no tests to run at all.
+        String expectedProjectKey = projectPath.toAbsolutePath().normalize().toString();
+        verify(testHistoryPort).recordResults(expectedProjectKey, List.of());
     }
 
     private static WorkerPort.WorkerHandle handle(WorkerId workerId, BatchId batchId, WorkerResult result) {

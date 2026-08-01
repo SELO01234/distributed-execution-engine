@@ -52,8 +52,10 @@ src/main/java/org/setu/
 │   ├── domain/                  # Immutable models: TestUnit, ExecutionBatch, WorkerResult, ExecutionSummary
 │   ├── ports/
 │   │   ├── in/                  # Input ports (use-case interfaces the CLI calls)
-│   │   └── out/                 # Output ports (interfaces core depends on): WorkerPort, TestDiscoveryPort, ProjectAnalysisPort, ReportingPort, CoverageMergePort
+│   │   └── out/                 # Output ports (interfaces core depends on): WorkerPort, TestDiscoveryPort, ProjectAnalysisPort, ReportingPort, CoverageMergePort, TestHistoryPort
 │   └── service/                 # Core implementations: SchedulingEngine, ResultAggregator, WorkerManager
+│       ├── scheduling/          # SchedulingStrategy implementations: EvenDistributionStrategy, HistoricalDurationStrategy
+│       └── history/             # NoOpTestHistoryPort (round-robin fallback default), ClassLevelTestResultAggregator
 │
 └── adapter/
     ├── in/
@@ -62,7 +64,9 @@ src/main/java/org/setu/
         ├── docker/              # DockerWorkerAdapter implements WorkerPort
         ├── maven/               # MavenTestDiscoveryAdapter implements TestDiscoveryPort
         ├── console/             # ConsoleRenderingAdapter implements ReportingPort
-        └── coverage/            # JacocoCoverageMergeAdapter implements CoverageMergePort
+        ├── coverage/            # JacocoCoverageMergeAdapter implements CoverageMergePort
+        ├── config/              # WorkerCatalog / HistoryDatabaseConfig YAML parsing
+        └── history/             # PostgresTestHistoryAdapter implements TestHistoryPort
 ```
 
 - **Entry point:** `org.setu.Main` (configured as the JAR manifest main class)
@@ -76,6 +80,7 @@ src/main/java/org/setu/
 |---|---|
 | [picocli](https://picocli.info/) (`info.picocli:picocli`) | CLI argument parsing. Annotation processor wired into Maven compiler plugin. |
 | `com.github.docker-java:docker-java` (httpclient5 transport) | Docker integration for managing execution containers. |
+| `org.postgresql:postgresql` | JDBC driver for the optional Postgres-backed history store (`PostgresTestHistoryAdapter`), used by historical-duration-aware scheduling. |
 | SLF4J API + Logback Classic | Logging. |
 | Lombok | Compile-time annotation processor. Not bundled in the final JAR. |
 | JUnit Jupiter + Mockito | Testing. |
@@ -129,7 +134,7 @@ The architecture is **Hexagonal (Ports & Adapters)**. The core hexagon is techno
 ┌───────────────────────▼─────────────────────────────┐
 │                  OUTPUT ADAPTERS                    │
 │  DockerWorker · MavenDiscovery · ConsoleRenderer    │
-│  · JacocoCoverageMerge                              │
+│  · JacocoCoverageMerge · PostgresTestHistory        │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -140,8 +145,8 @@ The architecture is **Hexagonal (Ports & Adapters)**. The core hexagon is techno
 | CLI (`BuildRunnerCommand`) | Input adapter |
 | `RunExecutionUseCase` | Input port |
 | `SchedulingEngine`, `ResultAggregator`, `WorkerManager` | Core service |
-| `WorkerPort`, `TestDiscoveryPort`, `ProjectAnalysisPort`, `ReportingPort`, `CoverageMergePort` | Output ports |
-| `DockerWorkerAdapter`, `MavenTestDiscoveryAdapter`, `ConsoleRenderingAdapter`, `JacocoCoverageMergeAdapter` | Output adapters |
+| `WorkerPort`, `TestDiscoveryPort`, `ProjectAnalysisPort`, `ReportingPort`, `CoverageMergePort`, `TestHistoryPort` | Output ports |
+| `DockerWorkerAdapter`, `MavenTestDiscoveryAdapter`, `ConsoleRenderingAdapter`, `JacocoCoverageMergeAdapter`, `PostgresTestHistoryAdapter` | Output adapters |
 
 Each component has a single responsibility and communicates through interfaces.
  
@@ -170,9 +175,10 @@ The heart of the system.
 - Analyze discovered tests and divide them into execution batches.
 - Decide worker allocation and balance workload.
 - Must **not know how workers are executed**.
-- Scheduling algorithms must be pluggable. Possible strategies:
-    - Even distribution
-    - Historical duration balancing
+- Scheduling algorithms are pluggable via `SchedulingStrategy`. Implemented today:
+    - **Even distribution** (`EvenDistributionStrategy`) — round-robin by count. The default, and the automatic fallback whenever no history store is configured.
+    - **Historical duration balancing** (`HistoricalDurationStrategy`) — bin-packs classes by real historical duration (longest-processing-time-first), read from a `TestHistoryPort`. Backed by `PostgresTestHistoryAdapter` when the worker catalog config declares a `history:` block; see the README's "History-based scheduling" section for setup and the exact fallback/fail-fast rules.
+  Not yet implemented, tracked in the roadmap below:
     - Spring context-aware scheduling
     - Resource-aware scheduling
 ### Worker Manager
@@ -258,9 +264,8 @@ Worker failures must **not** immediately terminate the entire execution unless e
 
 Potential future features (enabled through extension, not architectural redesign):
 
-- Historical execution database and adaptive scheduling.
 - Spring context grouping.
-- Flaky test detection.
+- Flaky test detection (the history store's `test_class_execution` table already records per-run outcomes, but nothing consumes them for flakiness yet).
 - Distributed execution and Kubernetes worker implementation.
 - Remote worker pools.
 - Build cache integration.

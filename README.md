@@ -16,7 +16,7 @@ Given a project, it:
 
 1. Detects the build tool and validates the project structure (currently Maven).
 2. Discovers test classes.
-3. Splits them evenly across up to `--max-workers` batches.
+3. Splits them across up to `--max-workers` batches — evenly by count by default, or by each class's real historical duration when a [history store](#history-based-scheduling-history-config) is configured.
 4. Runs each batch in its own Docker container, streaming live, color-coded, per-worker logs as it goes.
 5. Reads each container's real Surefire test reports — not just its exit code — to recover an accurate, per-test pass/fail/skip breakdown, so one failing class doesn't get mistaken for every class in its batch having failed.
 6. Instruments each worker with JaCoCo and merges every worker's raw coverage data into a single `target/site/jacoco/jacoco.xml` — the same report a plain sequential `mvn test` run would produce, despite the tests having run split across N containers.
@@ -98,6 +98,35 @@ build-runner --path=/workspace/project --runner=maven
 
 **The image must speak Build Runner's worker contract**, not just be a JDK image: its entrypoint receives one argument per test unit (`org.example.FooTest` or `org.example.FooTest#method`), is expected to run them via Maven against the project mounted at its working directory, and must exit with Maven's own exit code. It's also expected to attach JaCoCo's agent (via the `org.jacoco:jacoco-maven-plugin:<version>:prepare-agent` ad-hoc goal — never declared in the *target* project's own `pom.xml`) ahead of `test`, so build-runner can merge coverage across workers (see [Coverage](#coverage) below); an image whose entrypoint skips this step will still run tests correctly, but no `jacoco.xml` will ever be produced for that run — silently, not as an error. `src/main/resources/docker/worker/maven/Dockerfile` and `run-tests.sh` are exactly that — build from them (swapping in your own base image or registry) rather than pointing `image:` at a bare `eclipse-temurin`/`openjdk` tag, which has no idea what to do with a test class name.
 
+### History-based scheduling (`history:` config)
+
+By default, Build Runner splits tests evenly by count — it has no notion of how long any given class actually takes. Point it at a shared **PostgreSQL** database via the same worker catalog YAML file used above, and it switches to balancing batches by each class's *real*, historical execution duration instead:
+
+```yaml
+history:
+  host: db.internal.example.com
+  port: 5432                       # optional, defaults to 5432
+  database: build_runner_history
+  username: build_runner
+  password_env: BUILD_RUNNER_DB_PASSWORD   # optional; this is already the default
+```
+
+The password itself is never written to the YAML file — `password_env` names an environment variable to read it from at connection time:
+
+```bash
+export BUILD_RUNNER_DB_PASSWORD=your-password
+build-runner --path=/workspace/project --runner=maven --config=/etc/build-runner/catalog.yml
+```
+
+**How it works:**
+- Every run records each test class's duration and outcome to the database — a bounded rolling window of the last 10 runs per class, not an unbounded log; older runs are pruned automatically as new ones come in.
+- The next run reads those durations back and bin-packs classes into batches longest-processing-time-first, so a handful of slow classes get spread across different workers instead of landing together by chance.
+- A brand-new project with no history yet, or a class with no recorded runs, falls back to a neutral flat duration for that class — everything still runs, batching just isn't yet duration-aware for it. Expect the first couple of runs against a fresh project to be noisier than later ones, as the rolling window fills in.
+- **If `history:` is omitted entirely**, nothing changes: no database connection is attempted, and batching stays even-by-count.
+- **If `history:` is present but the database is unreachable** (bad host/port/credentials), the whole invocation fails immediately with a clear configuration error, before any test runs — never a silent fallback to even distribution.
+
+The schema (two small tables, `project` and `test_class_execution`) is created automatically on first connection — no manual migration step.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -170,4 +199,4 @@ The **core** (`org.setu.core`) holds the domain model and orchestration logic �
 
 ## Project status
 
-Early development. Currently supports Maven + JUnit projects, executed in Docker containers on a single machine, with even (count-based) batch distribution and merged JaCoCo coverage reporting. See `CLAUDE.md` for the full architecture reference and roadmap — historical-duration-aware scheduling, Spring-context grouping, flaky test detection, and additional execution backends are tracked there as future extensions, not yet implemented.
+Early development. Currently supports Maven + JUnit projects, executed in Docker containers on a single machine, with even (count-based) or [historical-duration-aware](#history-based-scheduling-history-config) batch distribution and merged JaCoCo coverage reporting. See `CLAUDE.md` for the full architecture reference and roadmap — Spring-context grouping, flaky test detection, and additional execution backends are tracked there as future extensions, not yet implemented.

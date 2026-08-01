@@ -5,6 +5,7 @@ import org.setu.core.domain.ExecutionRequest;
 import org.setu.core.domain.ExecutionSummary;
 import org.setu.core.domain.ProjectMetadata;
 import org.setu.core.domain.ResourceProfile;
+import org.setu.core.domain.TestResult;
 import org.setu.core.domain.TestUnit;
 import org.setu.core.domain.WorkerResult;
 import org.setu.core.domain.exception.InsufficientCapacityException;
@@ -12,6 +13,8 @@ import org.setu.core.ports.in.RunExecutionUseCase;
 import org.setu.core.ports.out.ProjectAnalysisPort;
 import org.setu.core.ports.out.ReportingPort;
 import org.setu.core.ports.out.TestDiscoveryPort;
+import org.setu.core.ports.out.TestHistoryPort;
+import org.setu.core.service.history.ClassLevelTestResultAggregator;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -63,14 +66,27 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
     private final WorkerManager workerManager;
     private final ResultAggregator resultAggregator;
     private final ReportingPort reportingPort;
+    private final TestHistoryPort testHistoryPort;
 
+    /**
+     * @param testHistoryPort the store this orchestrator reads historical
+     *                        test durations from (to derive the {@code
+     *                        projectKey} handed to {@link SchedulingEngine})
+     *                        and writes each run's results back to (see
+     *                        {@link #finish}). When no history store is
+     *                        configured, the composition root is expected to
+     *                        inject {@code
+     *                        core.service.history.NoOpTestHistoryPort} rather
+     *                        than leave this {@code null}
+     */
     public ExecutionOrchestrator(
             ProjectAnalysisPort projectAnalysisPort,
             TestDiscoveryPort testDiscoveryPort,
             SchedulingEngine schedulingEngine,
             WorkerManager workerManager,
             ResultAggregator resultAggregator,
-            ReportingPort reportingPort
+            ReportingPort reportingPort,
+            TestHistoryPort testHistoryPort
     ) {
         this.projectAnalysisPort = Objects.requireNonNull(projectAnalysisPort, "projectAnalysisPort must not be null");
         this.testDiscoveryPort = Objects.requireNonNull(testDiscoveryPort, "testDiscoveryPort must not be null");
@@ -78,8 +94,13 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
         this.workerManager = Objects.requireNonNull(workerManager, "workerManager must not be null");
         this.resultAggregator = Objects.requireNonNull(resultAggregator, "resultAggregator must not be null");
         this.reportingPort = Objects.requireNonNull(reportingPort, "reportingPort must not be null");
+        this.testHistoryPort = Objects.requireNonNull(testHistoryPort, "testHistoryPort must not be null");
     }
 
+    /**
+     * @param request the validated invocation configuration to run
+     * @return the final aggregated outcome of the run
+     */
     @Override
     public ExecutionSummary run(ExecutionRequest request) {
         Objects.requireNonNull(request, "request must not be null");
@@ -92,6 +113,10 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
         Instant startedAt = Instant.now();
 
         ProjectMetadata projectMetadata = projectAnalysisPort.analyze(request.projectPath());
+        // Derived once, right after project analysis, so both the scheduling
+        // lookup and the post-run recording (in finish()) agree on exactly
+        // the same project scope for this invocation.
+        String projectKey = projectKeyOf(projectMetadata);
         List<TestUnit> testUnits = testDiscoveryPort.discoverTests(projectMetadata);
 
         if (testUnits.isEmpty()) {
@@ -99,20 +124,94 @@ public final class ExecutionOrchestrator implements RunExecutionUseCase {
             // nothing to schedule or run, so short-circuit rather than pass an
             // empty list into SchedulingEngine, which rejects it as a guard
             // against silently producing zero batches for a non-empty run.
-            return finish(List.of(), startedAt, request.projectPath());
+            return finish(List.of(), startedAt, request.projectPath(), projectKey);
         }
 
-        List<ExecutionBatch> batches = schedulingEngine.createBatches(testUnits, request.maxParallelWorkers());
+        List<ExecutionBatch> batches = schedulingEngine.createBatches(testUnits, request.maxParallelWorkers(), projectKey);
         List<WorkerResult> workerResults = workerManager.runBatches(
                 batches, request.projectPath(), request.failFast(), reportingPort::onWorkerEvent);
 
-        return finish(workerResults, startedAt, request.projectPath());
+        return finish(workerResults, startedAt, request.projectPath(), projectKey);
     }
 
-    private ExecutionSummary finish(List<WorkerResult> workerResults, Instant startedAt, Path projectPath) {
+    /**
+     * Aggregates {@code workerResults} into the final {@link ExecutionSummary},
+     * reports it, and — unconditionally, even for an empty {@code
+     * workerResults} — records every collected {@link TestResult} to {@link
+     * #testHistoryPort} so future invocations' scheduling decisions can
+     * benefit from this run's timings. Recording happens before the summary
+     * is built so a failure specific to result aggregation or reporting can
+     * never suppress an otherwise-successful write to history; {@link
+     * TestHistoryPort} implementations are expected to treat an empty list
+     * as a harmless no-op.
+     *
+     * <p>The flattened {@code TestResult}s collected here may be reported at
+     * method granularity — {@code
+     * org.setu.adapter.out.docker.WorkerBatchResultAssembler} deliberately
+     * emits one result per test method (keyed like {@code
+     * "org.example.ATest#methodName"}) whenever a real Surefire report is
+     * available, for granular per-test console detail. History, however,
+     * must be recorded at class granularity: {@code
+     * core.service.scheduling.HistoricalDurationStrategy} looks up average
+     * durations keyed by the class-level {@link
+     * org.setu.core.domain.TestUnitId}s that {@link TestUnit}s (and
+     * therefore batches) are built from, and a method-level key can never
+     * match a class-level lookup. {@link ClassLevelTestResultAggregator}
+     * bridges this gap by collapsing method-level results back down to one
+     * result per class — summing durations and rolling up outcomes — right
+     * before they are handed to {@link #testHistoryPort}, so what gets
+     * recorded is always in the same vocabulary the scheduler will later
+     * query it in.
+     *
+     * @param workerResults every worker's outcome for this run; possibly
+     *                      empty (a project with no discovered tests)
+     * @param startedAt     when this run began, for the summary's duration
+     * @param projectPath   the project root, for the summary
+     * @param projectKey    this run's project scope, as derived by {@link
+     *                      #projectKeyOf}, used to record results under the
+     *                      same scope {@link #run} looked history up under
+     * @return the final aggregated outcome
+     */
+    private ExecutionSummary finish(
+            List<WorkerResult> workerResults, Instant startedAt, Path projectPath, String projectKey) {
+        List<TestResult> allTestResults = workerResults.stream()
+                .flatMap(workerResult -> workerResult.testResults().stream())
+                .toList();
+        testHistoryPort.recordResults(projectKey, ClassLevelTestResultAggregator.aggregate(allTestResults));
+
         ExecutionSummary summary = resultAggregator.aggregate(workerResults, startedAt, Instant.now(), projectPath);
         reportingPort.onExecutionSummary(summary);
         return summary;
+    }
+
+    /**
+     * Derives the opaque project scope used to key both historical-duration
+     * lookups (via {@link SchedulingEngine}) and result recording (in {@link
+     * #finish}), from metadata already collected during project analysis —
+     * no separate analysis step is needed just for this.
+     *
+     * <p>Prefers {@code groupId:artifactId} from {@link
+     * ProjectMetadata#attributes()} (e.g. as collected from a Maven POM),
+     * since that identifies a project stably regardless of which directory
+     * or machine it happens to be checked out into — important for a central,
+     * shared history store queried across many different CI agents. Falls
+     * back to the project's absolute, normalized path when either attribute
+     * is unavailable (e.g. an unrecognized build tool), which is at least
+     * stable across repeated runs on the same machine even if not across
+     * machines.
+     *
+     * @param metadata the project metadata collected by {@link
+     *                 #projectAnalysisPort}
+     * @return the opaque project key to scope this run's {@link
+     * TestHistoryPort} interactions to
+     */
+    private static String projectKeyOf(ProjectMetadata metadata) {
+        String groupId = metadata.attributes().get("groupId");
+        String artifactId = metadata.attributes().get("artifactId");
+        if (groupId != null && artifactId != null) {
+            return groupId + ":" + artifactId;
+        }
+        return metadata.projectPath().toAbsolutePath().normalize().toString();
     }
 
     /**

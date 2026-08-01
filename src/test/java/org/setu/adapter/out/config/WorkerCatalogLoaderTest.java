@@ -261,8 +261,73 @@ class WorkerCatalogLoaderTest {
         assertTrue(loader.resolveForJavaVersion(catalog, "maven", "17", DEFAULT_CPU_CORES, DEFAULT_MEMORY_BYTES).isEmpty());
     }
 
+    @Test
+    void parsesAHistoryBlockWithAllFieldsExplicit(@TempDir Path dir) throws IOException {
+        Path configFile = Files.writeString(dir.resolve("catalog.yml"), """
+                runners:
+                  - type: maven
+                    language: java
+                    runtimes:
+                      - image: myharbor.com/java/jdk21-worker:1.0
+                        default: true
+                history:
+                  host: db.internal.example.com
+                  port: 6543
+                  database: build_runner_history
+                  username: build_runner
+                  password_env: CUSTOM_DB_PASSWORD_ENV
+                """);
+
+        WorkerCatalog catalog = loader.load(configFile);
+
+        HistoryDatabaseConfig history = catalog.history();
+        assertEquals("db.internal.example.com", history.host());
+        assertEquals(6543, history.port());
+        assertEquals("build_runner_history", history.database());
+        assertEquals("build_runner", history.username());
+        assertEquals("CUSTOM_DB_PASSWORD_ENV", history.passwordEnv());
+    }
+
+    @Test
+    void historyBlockFillsDocumentedDefaultsWhenPortAndPasswordEnvAreOmitted(@TempDir Path dir) throws IOException {
+        Path configFile = Files.writeString(dir.resolve("catalog.yml"), """
+                runners:
+                  - type: maven
+                    language: java
+                    runtimes:
+                      - image: myharbor.com/java/jdk21-worker:1.0
+                        default: true
+                history:
+                  host: db.internal.example.com
+                  database: build_runner_history
+                  username: build_runner
+                """);
+
+        WorkerCatalog catalog = loader.load(configFile);
+
+        HistoryDatabaseConfig history = catalog.history();
+        assertEquals(HistoryDatabaseConfig.DEFAULT_PORT, history.port());
+        assertEquals(HistoryDatabaseConfig.DEFAULT_PASSWORD_ENV, history.passwordEnv());
+    }
+
+    @Test
+    void catalogWithNoHistoryKeyParsesWithNullHistory(@TempDir Path dir) throws IOException {
+        Path configFile = Files.writeString(dir.resolve("catalog.yml"), """
+                runners:
+                  - type: maven
+                    language: java
+                    runtimes:
+                      - image: myharbor.com/java/jdk21-worker:1.0
+                        default: true
+                """);
+
+        WorkerCatalog catalog = loader.load(configFile);
+
+        assertNull(catalog.history());
+    }
+
     private static WorkerCatalog catalogWithRunner(String type, List<RuntimeCatalogEntry> runtimes) {
-        return new WorkerCatalog(List.of(new RunnerCatalogEntry(type, type, runtimes)));
+        return new WorkerCatalog(List.of(new RunnerCatalogEntry(type, type, runtimes)), null);
     }
 
     private static RuntimeCatalogEntry runtime(String version, String image, Integer cpuCores, String memory, boolean isDefault) {
